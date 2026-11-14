@@ -1116,6 +1116,14 @@ fun XsmmAccountScreen(navController: NavController) {
                         val isPageLinked = linkedFbUids.contains(effectivePageUid) || linkedFbUids.contains(page.pageId)
                         val pageAvatar = livePageAvatars[page.pageId] ?: page.avatar.ifBlank { "https://graph.facebook.com/v19.0/$effectivePageUid/picture?type=large" }
 
+                        val pCleanEff = effectivePageUid.lowercase()
+                        val pCleanOrig = page.pageId.trim().lowercase()
+                        val pCleanAdd = page.additionalProfileId.trim().lowercase()
+                        val pStatus = fbStatusMap[pCleanEff] ?: fbStatusMap[pCleanOrig] ?: (if (pCleanAdd.isNotBlank()) fbStatusMap[pCleanAdd] else null) ?: ""
+                        val pSuccess = fbSuccessCountMap[pCleanEff] ?: fbSuccessCountMap[pCleanOrig] ?: (if (pCleanAdd.isNotBlank()) fbSuccessCountMap[pCleanAdd] else null) ?: 0
+                        val pError = fbErrorCountMap[pCleanEff] ?: fbErrorCountMap[pCleanOrig] ?: (if (pCleanAdd.isNotBlank()) fbErrorCountMap[pCleanAdd] else null) ?: 0
+                        val pDetail = fbErrorDetailMap[pCleanEff] ?: fbErrorDetailMap[pCleanOrig] ?: (if (pCleanAdd.isNotBlank()) fbErrorDetailMap[pCleanAdd] else null) ?: ""
+
                         XsmmPageItem(
                             pageId = effectivePageUid,
                             pageName = page.pageName.ifBlank { "Page: $effectivePageUid" },
@@ -1123,7 +1131,11 @@ fun XsmmAccountScreen(navController: NavController) {
                             avatarUrl = pageAvatar,
                             isLive = page.isLive,
                             isLinked = isPageLinked,
-                            isRunning = isPageRunning
+                            isRunning = isPageRunning,
+                            runStatus = pStatus,
+                            successCount = pSuccess,
+                            errorCount = pError,
+                            errorDetail = pDetail
                         )
                     }
 

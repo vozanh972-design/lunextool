@@ -101,6 +101,10 @@ data class XsmmPageItem(
     val isLinked: Boolean = false,
     val isRunning: Boolean = false,
     val isReloading: Boolean = false,
+    val runStatus: String = "",
+    val successCount: Int = 0,
+    val errorCount: Int = 0,
+    val errorDetail: String = "",
 )
 
 /** Một tài khoản trong danh sách. Có đầy đủ avatar, follower, tim, ngày tạo, trạng thái từ API. */
@@ -736,6 +740,67 @@ private fun AccountRow(
                     }
                 }
 
+                // Khối trạng thái thời gian thực cho tài khoản mẹ Facebook
+                val fbMotherStatus = when {
+                    account.runStatus.isNotBlank() -> account.runStatus
+                    !account.isLive -> "Lỗi: Kháng nghị / Checkpoint / Die"
+                    account.isRunning -> "Đang chạy..."
+                    else -> ""
+                }
+                if (fbMotherStatus.isNotBlank() || account.successCount > 0 || account.errorCount > 0 || account.isRunning) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFFF8FAFC))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f, fill = false)) {
+                            if (fbMotherStatus.isNotBlank()) {
+                                BasicText(
+                                    fbMotherStatus,
+                                    style = type(
+                                        12f,
+                                        FontWeight.SemiBold,
+                                        if (!account.isLive || fbMotherStatus.contains("Lỗi", ignoreCase = true) || fbMotherStatus.contains("DIE", ignoreCase = true) || fbMotherStatus.contains("hết hạn", ignoreCase = true)) Alx.Danger else Alx.Blue
+                                    ),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (account.successCount > 0 || account.errorCount > 0) {
+                                Spacer(Modifier.height(3.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    BasicText(
+                                        "✔ Hoàn thành: ${account.successCount}",
+                                        style = type(11f, FontWeight.Bold, LiveGreen)
+                                    )
+                                    BasicText(
+                                        "✖ Lỗi: ${account.errorCount}",
+                                        style = type(11f, FontWeight.Bold, if (account.errorCount > 0) Alx.Danger else Alx.Muted)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (onOpenInfoAccount != null && (account.errorDetail.isNotBlank() || account.errorCount > 0 || !account.isLive || fbMotherStatus.contains("Lỗi", ignoreCase = true))) {
+                            Spacer(Modifier.width(8.dp))
+                            PressBox(
+                                onClick = onOpenInfoAccount,
+                                modifier = Modifier.size(24.dp).clip(CircleShape).background(Color(0xFFFDECEC)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                SvgIcon(Warning, 12.dp, Color(0xFFC9363B), 2f)
+                            }
+                        }
+                    }
+                }
+
                 // Dưới tài khoản mẹ: Danh sách Page hoặc "Tài khoản không có page"
                 if (account.pages.isNotEmpty()) {
                     Row(
@@ -1218,73 +1283,125 @@ private fun PageRow(
             .border(1.dp, if (selected) Alx.Blue.copy(alpha = 0.5f) else Color(0xFFF1F5F9), shape)
             .padding(10.dp)
     ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            PressBox(onClick = onToggle) {
-                Checkbox(selected)
-            }
-
-            Box(
-                Modifier.size(38.dp).clip(CircleShape).background(Color(0xFF0D9488)),
-                contentAlignment = Alignment.Center
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (page.avatarUrl.isNotBlank() && !page.avatarUrl.contains("84628273_176159830277856")) {
-                    AsyncImage(
-                        model = page.avatarUrl,
-                        contentDescription = "Avatar Page",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    BasicText(
-                        page.pageName.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "P",
-                        style = type(14f, FontWeight.ExtraBold, Alx.White)
-                    )
+                PressBox(onClick = onToggle) {
+                    Checkbox(selected)
                 }
-            }
 
-            Column(Modifier.weight(1f)) {
-                BasicText(
-                    "Page: ${page.pageName}",
-                    style = type(14f, FontWeight.Bold, Alx.Ink),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(2.dp))
-                BasicText(
-                    "UID: ${page.displayUid.ifBlank { page.pageId }}",
-                    style = type(12f, FontWeight.Medium, Alx.Muted).copy(fontStyle = FontStyle.Italic),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // Nút (i) xem chi tiết / lỗi page
-            if (onOpenInfo != null) {
-                PressBox(
-                    onClick = onOpenInfo,
-                    modifier = Modifier.size(26.dp).clip(CircleShape).background(Color(0xFFEFF6FF)),
+                Box(
+                    Modifier.size(38.dp).clip(CircleShape).background(Color(0xFF0D9488)),
                     contentAlignment = Alignment.Center
                 ) {
-                    SvgIcon(Info, 13.dp, Alx.Blue, 2f)
-                }
-            }
-
-            // Nút tròn to Play / Dừng
-            if (onTogglePlay != null) {
-                PressBox(
-                    onClick = onTogglePlay,
-                    modifier = Modifier.size(36.dp).clip(CircleShape)
-                        .background(if (page.isRunning) Alx.Danger else Alx.Blue),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (page.isRunning) {
-                        Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(Alx.White))
+                    if (page.avatarUrl.isNotBlank() && !page.avatarUrl.contains("84628273_176159830277856")) {
+                        AsyncImage(
+                            model = page.avatarUrl,
+                            contentDescription = "Avatar Page",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
                     } else {
-                        SvgIcon(Play, 13.dp, Alx.White, 2f, fill = true)
+                        BasicText(
+                            page.pageName.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "P",
+                            style = type(14f, FontWeight.ExtraBold, Alx.White)
+                        )
+                    }
+                }
+
+                Column(Modifier.weight(1f)) {
+                    BasicText(
+                        "Page: ${page.pageName}",
+                        style = type(14f, FontWeight.Bold, Alx.Ink),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    BasicText(
+                        "UID: ${page.displayUid.ifBlank { page.pageId }}",
+                        style = type(12f, FontWeight.Medium, Alx.Muted).copy(fontStyle = FontStyle.Italic),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Nút (i) xem chi tiết / lỗi page
+                if (onOpenInfo != null) {
+                    PressBox(
+                        onClick = onOpenInfo,
+                        modifier = Modifier.size(26.dp).clip(CircleShape).background(Color(0xFFEFF6FF)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SvgIcon(Info, 13.dp, Alx.Blue, 2f)
+                    }
+                }
+
+                // Nút tròn to Play / Dừng
+                if (onTogglePlay != null) {
+                    PressBox(
+                        onClick = onTogglePlay,
+                        modifier = Modifier.size(36.dp).clip(CircleShape)
+                            .background(if (page.isRunning) Alx.Danger else Alx.Blue),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (page.isRunning) {
+                            Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.dp)).background(Alx.White))
+                        } else {
+                            SvgIcon(Play, 13.dp, Alx.White, 2f, fill = true)
+                        }
+                    }
+                }
+            }
+
+            // Khối trạng thái thời gian thực cho Page
+            val pStatusText = when {
+                page.runStatus.isNotBlank() -> page.runStatus
+                page.isRunning -> "Đang chạy..."
+                else -> ""
+            }
+            if (pStatusText.isNotBlank() || page.successCount > 0 || page.errorCount > 0 || page.isRunning) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.White)
+                        .border(1.dp, Color(0xFFEEF2F6), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f, fill = false)) {
+                        if (pStatusText.isNotBlank()) {
+                            BasicText(
+                                pStatusText,
+                                style = type(
+                                    11.5f,
+                                    FontWeight.SemiBold,
+                                    if (pStatusText.contains("Lỗi", ignoreCase = true) || pStatusText.contains("DIE", ignoreCase = true) || pStatusText.contains("hết hạn", ignoreCase = true)) Alx.Danger else Color(0xFF0D9488)
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (page.successCount > 0 || page.errorCount > 0) {
+                            Spacer(Modifier.height(2.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                BasicText(
+                                    "✔ Hoàn thành: ${page.successCount}",
+                                    style = type(10.5f, FontWeight.Bold, LiveGreen)
+                                )
+                                BasicText(
+                                    "✖ Lỗi: ${page.errorCount}",
+                                    style = type(10.5f, FontWeight.Bold, if (page.errorCount > 0) Alx.Danger else Alx.Muted)
+                                )
+                            }
+                        }
                     }
                 }
             }
