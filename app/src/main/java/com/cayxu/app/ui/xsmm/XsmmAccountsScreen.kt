@@ -183,6 +183,7 @@ private val Info = listOf(
     "M12 11v5"
 )
 private val Check = listOf("M5 13l4 4L19 7")
+private val Pencil = listOf("M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z")
 private val Warning = listOf(
     "M12 9v4",
     "M12 17h.01",
@@ -228,6 +229,7 @@ fun XsmmAccountsScreen(
     onReloadPage: ((parentAcc: XsmmAccount, page: XsmmPageItem) -> Unit)? = null,
     onOpenInfoAccount: ((XsmmAccount) -> Unit)? = null,
     onOpenInfoPage: ((parentAcc: XsmmAccount, page: XsmmPageItem) -> Unit)? = null,
+    onChangeAvatar: ((XsmmAccount) -> Unit)? = null,
 ) {
     val types = accountTypes[state.selectedPlatform].orEmpty()
     val visible = state.visibleAccounts()
@@ -331,6 +333,7 @@ fun XsmmAccountsScreen(
                             onReloadPage = onReloadPage?.let { cb -> { p -> cb(acc, p) } },
                             onOpenInfoAccount = onOpenInfoAccount?.let { { it(acc) } },
                             onOpenInfoPage = onOpenInfoPage?.let { cb -> { p -> cb(acc, p) } },
+                            onChangeAvatar = onChangeAvatar?.let { { it(acc) } },
                             onClick = { onToggleAccount(acc) }
                         )
                     }
@@ -628,6 +631,7 @@ private fun AccountRow(
     onReloadPage: ((XsmmPageItem) -> Unit)? = null,
     onOpenInfoAccount: (() -> Unit)? = null,
     onOpenInfoPage: ((XsmmPageItem) -> Unit)? = null,
+    onChangeAvatar: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(18.dp)
@@ -886,10 +890,11 @@ private fun AccountRow(
                 ) {
                     Checkbox(selected)
 
-                    // Avatar 42.dp với chấm xanh/đỏ góc dưới bên phải
-                    Box(modifier = Modifier.size(42.dp), contentAlignment = Alignment.Center) {
-                        Box(
-                            modifier = Modifier.fillMaxSize().clip(CircleShape).background(igSoft),
+                    // Avatar 42.dp với nút cây bút đổi Avatar (TopEnd) + chấm xanh/đỏ (BottomEnd)
+                    Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        PressBox(
+                            onClick = { onChangeAvatar?.invoke() },
+                            modifier = Modifier.size(42.dp).clip(CircleShape).background(igSoft),
                             contentAlignment = Alignment.Center
                         ) {
                             if (account.avatarUrl.isNotBlank()) {
@@ -904,6 +909,20 @@ private fun AccountRow(
                                     account.name.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "A",
                                     style = type(15f, FontWeight.ExtraBold, igAccent)
                                 )
+                            }
+                        }
+                        if (onChangeAvatar != null) {
+                            PressBox(
+                                onClick = onChangeAvatar,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(Alx.White)
+                                    .border(1.dp, igAccent.copy(alpha = 0.45f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                SvgIcon(Pencil, 10.dp, igAccent, 2f)
                             }
                         }
                         // Dấu chấm góc dưới bên phải (FB style)

@@ -1742,6 +1742,12 @@ fun XsmmAccountScreen(navController: NavController) {
             } else {
                 selectedErrorDetailAccount = page.pageId
             }
+        },
+        onChangeAvatar = { acc ->
+            if (currentPlatform == XsmmPlatform.Instagram) {
+                targetAvatarChangeUsername = acc.id
+                pickAvatarLauncher.launch("image/*")
+            }
         }
     )
 
