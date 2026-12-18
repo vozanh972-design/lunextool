@@ -952,12 +952,14 @@ fun GolikeAccountScreen(navController: NavController) {
 
                     val lines = rawInput.lines().map { it.trim() }.filter { it.isNotBlank() }
                     val hasValidCookieLine = lines.any { line ->
-                        val rawCookie = if (line.contains("|")) line.substring(0, line.lastIndexOf("|")).trim() else line
-                        rawCookie.contains("sessionid") && rawCookie.contains("ds_user_id") && rawCookie.contains("csrftoken")
+                        val lastPipe = line.lastIndexOf("|")
+                        val maybeProxy = if (lastPipe >= 0) line.substring(lastPipe + 1).trim() else ""
+                        val rawCookie = if (lastPipe >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) line.substring(0, lastPipe).trim() else line
+                        IgTaToolClient.isValidCookieOrToken(rawCookie)
                     }
 
                     if (!hasValidCookieLine) {
-                        Toast.makeText(context, "Cookie thiếu các trường bắt buộc (cần có sessionid, ds_user_id, csrftoken)", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "Thiếu Cookie hợp lệ (sessionid, ds_user_id) hoặc Token Bearer IGT:2", Toast.LENGTH_LONG).show()
                         return@GolikeInstagramAddSheet
                     }
 
@@ -972,30 +974,31 @@ fun GolikeAccountScreen(navController: NavController) {
                             for (line in lines) {
                                 var rawCookie = ""
                                 var proxyStr: String? = null
-                                if (line.contains("|")) {
-                                    val lastPipeIndex = line.lastIndexOf("|")
+                                val lastPipeIndex = line.lastIndexOf("|")
+                                val maybeProxy = if (lastPipeIndex >= 0) line.substring(lastPipeIndex + 1).trim() else ""
+                                if (lastPipeIndex >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) {
                                     rawCookie = line.substring(0, lastPipeIndex).trim()
-                                    proxyStr = line.substring(lastPipeIndex + 1).trim().takeIf { it.isNotBlank() }
+                                    proxyStr = maybeProxy.takeIf { it.isNotBlank() }
                                 } else {
                                     rawCookie = line
                                 }
 
-                                if (!rawCookie.contains("sessionid") || !rawCookie.contains("ds_user_id") || !rawCookie.contains("csrftoken")) {
+                                if (!IgTaToolClient.isValidCookieOrToken(rawCookie)) {
                                     continue
                                 }
+                                val normalizedToken = IgTaToolClient.cookieOrTokenToIgt2(rawCookie).token.ifBlank { rawCookie }
 
                                 val client = IgTaToolClient.buildClient(proxyStr)
-                                val info = IgTaToolClient.checkCookieIg(client, rawCookie)
+                                val info = IgTaToolClient.checkCookieIg(client, normalizedToken)
 
                                 if (info.isLive && info.username.isNotBlank()) {
                                     val tokens = IgTaToolClient.extractPageTokens(
                                         client = client,
-                                        cookie = rawCookie,
-                                        targetUrl = "https://www.instagram.com/"
+                                        cookie = normalizedToken
                                     )
                                     val dev = InstagramApiClient.getDeviceProfileFor(info.userId)
                                     val pic = try {
-                                        InstagramApiClient.fetchProfilePic(info.username, rawCookie, proxyStr)
+                                        InstagramApiClient.fetchProfilePic(info.username, normalizedToken, proxyStr)
                                     } catch (_: Exception) { null }
 
                                     withContext(Dispatchers.Main) {
@@ -1435,12 +1438,10 @@ fun GolikeAccountScreen(navController: NavController) {
                                 cachedLsd = effLsd.takeIf { it.isNotBlank() },
                                 userId = effUserId.takeIf { it.isNotBlank() }
                             )
-                            if (followRes.contains("1357004") || followRes.contains("checkpoint_required") || followRes.contains("login_required")) {
+                            val parsedFollow = IgTaToolClient.parseFollowResponseV2(followRes)
+                            if (!parsedFollow.isSuccess) {
                                 actionSuccess = false
-                                actionErrMsg = "Instagram yêu cầu xác minh / Checkpoint"
-                            } else if (!followRes.contains("\"following\":true") && !followRes.contains("xdt_create_friendship") && !followRes.contains("\"status\":\"ok\"")) {
-                                actionSuccess = false
-                                actionErrMsg = "Instagram từ chối Follow: $followRes"
+                                actionErrMsg = parsedFollow.message ?: "Instagram từ chối Follow: $followRes"
                             }
                         } else if (jobType.contains("like", ignoreCase = true) || jobType.contains("tym", ignoreCase = true)) {
                             GolikeRunningManager.statusMap[acc.id] = "Đang thực hiện Like / Tym Instagram..."
@@ -1459,12 +1460,10 @@ fun GolikeAccountScreen(navController: NavController) {
                                 cachedLsd = effLsd.takeIf { it.isNotBlank() },
                                 userId = effUserId.takeIf { it.isNotBlank() }
                             )
-                            if (likeRes.contains("1357004") || likeRes.contains("checkpoint_required") || likeRes.contains("login_required")) {
+                            val parsedLike = IgTaToolClient.parseTymResponseV2(likeRes)
+                            if (!parsedLike.isSuccess) {
                                 actionSuccess = false
-                                actionErrMsg = "Instagram yêu cầu xác minh / Checkpoint"
-                            } else if (!likeRes.contains("\"status\":\"ok\"") && !likeRes.contains("xdt_like_media") && !likeRes.contains("\"viewer_has_liked\":true")) {
-                                actionSuccess = false
-                                actionErrMsg = "Instagram từ chối Like: $likeRes"
+                                actionErrMsg = parsedLike.message ?: "Instagram từ chối Like: $likeRes"
                             }
                         }
 

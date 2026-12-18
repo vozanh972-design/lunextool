@@ -1,224 +1,369 @@
 package com.cayxu.app.automation.instagram
 
-import okhttp3.*
+import android.util.Base64
+import okhttp3.Credentials
+import okhttp3.FormBody
+import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.math.BigInteger
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
-import kotlin.random.Random
 
 /**
- * Module tương tác Instagram chuẩn 100% từ mã nguồn Python TA Tool ngày 28/09/2026 (commit 8aaf3fe)
- * Bỏ hoàn toàn GoMax / Web Gateway cũ.
+ * Instagram Mobile App API Client (100% i.instagram.com/api/v1/ + Bearer IGT:2:...).
+ *
+ * - Tự động nhận cả `Bearer IGT:2:...` lẫn Cookie thường (`ds_user_id` + `sessionid`)
+ *   và âm thầm chuyển đổi Cookie -> `Bearer IGT:2:...` Token.
+ * - Loại bỏ hoàn toàn logic Web Chrome (`www.instagram.com`, `fb_dtsg`, `lsd`, `graphql`).
+ * - Tuyệt đối KHÔNG gửi `X-IG-App-ID: 567310203415052` (gây lỗi "Sorry, this content isn't available").
  */
 object IgTaToolClient {
-    private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    private const val SEC_CH_UA = "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\""
+
+    const val MOBILE_USER_AGENT =
+        "Instagram 459.0.0.47.68 Android (30/11; 420dpi; 1080x2400; samsung; SM-A525F; a52q; qcom; en_US; 900000000)"
+
+    private const val API_BASE = "https://i.instagram.com/api/v1"
+    private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    data class Igt2Auth(
+        val token: String,
+        val userId: String,
+        val sessionId: String,
+        val csrfToken: String,
+        val rawInput: String
+    ) {
+        val isValid: Boolean get() = token.startsWith("Bearer IGT:2:") && userId.isNotBlank()
+    }
+
+    data class MobileDeviceIds(
+        val deviceId: String,
+        val familyDeviceId: String,
+        val androidId: String,
+        val pigeonSessionId: String
+    )
+
+    private val midCache = ConcurrentHashMap<String, String>()
+    private val claimCache = ConcurrentHashMap<String, String>()
+
+    // ================= 1. CHUYỂN ĐỔI NGẦM COOKIE -> BEARER IGT:2 TOKEN =================
+
+    fun isValidCookieOrToken(input: String): Boolean {
+        val trimmed = input.trim()
+        if (trimmed.isBlank()) return false
+        if (trimmed.contains("IGT:2:", ignoreCase = true)) {
+            return cookieOrTokenToIgt2(trimmed).isValid
+        }
+        return trimmed.contains("sessionid=") && (trimmed.contains("ds_user_id=") || cookieOrTokenToIgt2(trimmed).isValid)
+    }
+
+    fun cookieOrTokenToIgt2(rawInput: String): Igt2Auth {
+        val cleaned = rawInput.trim().trim('"').trim('\'')
+        if (cleaned.isBlank()) return Igt2Auth("", "", "", "", rawInput)
+
+        // Hỗ trợ định dạng username|pass|token|cookie hoặc username|pass|cookie
+        var candidate = cleaned
+        if (cleaned.contains("|") && !cleaned.startsWith("Bearer ", ignoreCase = true)) {
+            val parts = cleaned.split("|").map { it.trim() }.filter { it.isNotBlank() }
+            candidate = parts.firstOrNull { it.contains("IGT:2:", ignoreCase = true) }
+                ?: parts.firstOrNull { it.contains("sessionid=") }
+                ?: cleaned
+        }
+
+        // Trường hợp 1: Đã là Bearer IGT:2:... hoặc IGT:2:...
+        val igtIdx = candidate.indexOf("IGT:2:", ignoreCase = true)
+        if (igtIdx >= 0) {
+            val tokenPart = candidate.substring(igtIdx).trim().split(Regex("[\\s|]"))[0]
+            val b64 = tokenPart.substringAfter("IGT:2:", "").substringAfter("igt:2:", "")
+            val fullToken = "Bearer IGT:2:$b64"
+            var uid = ""
+            var sid = ""
+            try {
+                val decodedBytes = Base64.decode(b64, Base64.DEFAULT)
+                val json = JSONObject(String(decodedBytes, StandardCharsets.UTF_8))
+                uid = json.optString("ds_user_id", "")
+                sid = json.optString("sessionid", "")
+            } catch (_: Exception) {
+            }
+            if (uid.isBlank() && sid.contains(":")) {
+                uid = sid.substringBefore(":")
+            }
+            return Igt2Auth(
+                token = fullToken,
+                userId = uid,
+                sessionId = sid,
+                csrfToken = extractCookieField(candidate, "csrftoken"),
+                rawInput = rawInput
+            )
+        }
+
+        // Trường hợp 2: Cookie thường -> tự động đổi ngầm sang Bearer IGT:2:...
+        val rawSid = extractCookieField(candidate, "sessionid")
+        val decodedSid = safeUrlDecode(rawSid)
+        var uid = extractCookieField(candidate, "ds_user_id")
+        if (uid.isBlank() && decodedSid.contains(":")) {
+            uid = decodedSid.substringBefore(":")
+        }
+        val csrf = extractCookieField(candidate, "csrftoken")
+
+        if (decodedSid.isBlank() || uid.isBlank()) {
+            return Igt2Auth("", uid, decodedSid, csrf, rawInput)
+        }
+
+        val payloadJson = JSONObject().apply {
+            put("ds_user_id", uid)
+            put("sessionid", decodedSid)
+        }.toString()
+        val b64 = Base64.encodeToString(payloadJson.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+        return Igt2Auth(
+            token = "Bearer IGT:2:$b64",
+            userId = uid,
+            sessionId = decodedSid,
+            csrfToken = csrf,
+            rawInput = rawInput
+        )
+    }
+
+    private fun extractCookieField(cookie: String, name: String): String {
+        val m = Pattern.compile("(?:^|;|\\s)$name=([^;\\s]+)").matcher(cookie)
+        return if (m.find()) m.group(1)?.trim().orEmpty() else ""
+    }
+
+    private fun safeUrlDecode(value: String): String {
+        if (value.isBlank() || !value.contains("%")) return value
+        return try {
+            URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
+        } catch (_: Exception) {
+            value.replace("%3A", ":").replace("%3a", ":")
+        }
+    }
+
+    fun getDeviceIdsForUid(uid: String): MobileDeviceIds {
+        val seed = uid.ifBlank { "default_ig_uid" }
+        fun deterministicUuid(tag: String): String {
+            val md = MessageDigest.getInstance("SHA-256")
+                .digest("$seed:$tag".toByteArray(StandardCharsets.UTF_8))
+            return UUID.nameUUIDFromBytes(md).toString()
+        }
+        val hex16 = MessageDigest.getInstance("MD5")
+            .digest("$seed:android_id".toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        return MobileDeviceIds(
+            deviceId = deterministicUuid("device"),
+            familyDeviceId = deterministicUuid("family"),
+            androidId = "android-$hex16",
+            pigeonSessionId = "UFS-${deterministicUuid("pigeon")}-0"
+        )
+    }
+
+    // ================= 2. PROXY & OKHTTP CLIENT =================
 
     fun buildClient(proxyStr: String?): OkHttpClient {
         val builder = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
-            .retryOnConnectionFailure(true)
+            .followSslRedirects(true)
 
         if (!proxyStr.isNullOrBlank()) {
-            val clean = proxyStr.trim().removePrefix("http://").removePrefix("https://")
-            try {
-                if (clean.contains("@")) {
-                    val atParts = clean.split("@", limit = 2)
-                    val auth = atParts[0].split(":", limit = 2)
-                    val hostPort = atParts[1].split(":", limit = 2)
-                    val host = hostPort[0].trim()
-                    val port = hostPort.getOrNull(1)?.toIntOrNull() ?: 8080
+            val parts = proxyStr.trim().split(":")
+            if (parts.size >= 2) {
+                val host = parts[0].trim()
+                val port = parts[1].trim().toIntOrNull() ?: 0
+                if (host.isNotBlank() && port > 0) {
                     builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port)))
-                    if (auth.size >= 2) {
+                    if (parts.size >= 4) {
+                        val user = parts[2].trim()
+                        val pass = parts[3].trim()
                         builder.proxyAuthenticator { _, response ->
                             response.request.newBuilder()
-                                .header("Proxy-Authorization", Credentials.basic(auth[0].trim(), auth[1].trim()))
+                                .header("Proxy-Authorization", Credentials.basic(user, pass))
                                 .build()
                         }
                     }
-                } else {
-                    val p = clean.split(":")
-                    if (p.size >= 2) {
-                        val host = p[0].trim()
-                        val port = p[1].trim().toIntOrNull() ?: 8080
-                        builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port)))
-                        if (p.size >= 4) {
-                            builder.proxyAuthenticator { _, response ->
-                                response.request.newBuilder()
-                                    .header("Proxy-Authorization", Credentials.basic(p[2].trim(), p[3].trim()))
-                                    .build()
-                            }
-                        }
-                    }
                 }
-            } catch (_: Exception) {}
+            }
         }
         return builder.build()
     }
 
-    fun getIgHeaders(cookie: String, csrftoken: String, lsd: String = "", referer: String = "https://www.instagram.com/"): Headers {
-        val builder = Headers.Builder()
-            .add("accept", "*/*")
-            .add("accept-language", "vi-VN,vi;q=0.9,fr-FR;q=0.8,fr;q=0.7,en-US;q=0.6,en;q=0.5")
-            .add("content-type", "application/x-www-form-urlencoded")
-            .add("cookie", cookie)
-            .add("origin", "https://www.instagram.com")
-            .add("priority", "u=1, i")
-            .add("referer", referer)
-            .add("sec-ch-ua", SEC_CH_UA)
-            .add("sec-ch-ua-mobile", "?0")
-            .add("sec-ch-ua-platform", "\"Windows\"")
-            .add("sec-fetch-dest", "empty")
-            .add("sec-fetch-mode", "cors")
-            .add("sec-fetch-site", "same-origin")
-            .add("user-agent", USER_AGENT)
-            .add("x-asbd-id", "129477")
-            .add("x-csrftoken", csrftoken)
-            .add("x-ig-app-id", "936619743392459")
-            .add("x-ig-www-claim", "0")
-            .add("x-requested-with", "XMLHttpRequest")
-        if (lsd.isNotBlank()) {
-            builder.add("x-fb-lsd", lsd)
-        }
-        return builder.build()
+    // ================= 3. MOBILE APP HEADERS =================
+
+    fun getMobileHeaders(
+        auth: Igt2Auth,
+        userAgent: String = MOBILE_USER_AGENT
+    ): Headers {
+        val effectiveUa = if (userAgent.contains("Instagram", ignoreCase = true)) userAgent else MOBILE_USER_AGENT
+        val dev = getDeviceIdsForUid(auth.userId)
+        val b = Headers.Builder()
+            .add("User-Agent", effectiveUa)
+            .add("Authorization", auth.token)
+            .add("Accept", "*/*")
+            .add("Accept-Language", "vi-VN, en-US")
+            .add("X-IG-Capabilities", "3brTv10=")
+            .add("X-IG-Connection-Type", "WIFI")
+            .add("X-FB-HTTP-Engine", "Liger")
+            .add("X-IG-Device-ID", dev.deviceId)
+            .add("X-IG-Family-Device-ID", dev.familyDeviceId)
+            .add("X-IG-Android-ID", dev.androidId)
+            .add("X-Pigeon-Session-Id", dev.pigeonSessionId)
+        midCache[auth.userId]?.takeIf { it.isNotBlank() }?.let { b.add("X-MID", it) }
+        claimCache[auth.userId]?.takeIf { it.isNotBlank() }?.let { b.add("X-IG-WWW-Claim", it) }
+        return b.build()
     }
+
+    // Giữ tên hàm cũ để không vỡ compile nếu có chỗ gọi
+    fun getIgHeaders(
+        cookie: String,
+        csrftoken: String = "",
+        lsd: String = "",
+        referer: String = "https://i.instagram.com/"
+    ): Headers {
+        val auth = cookieOrTokenToIgt2(cookie)
+        return getMobileHeaders(auth)
+    }
+
+    private fun captureSessionHeaders(uid: String, res: Response) {
+        if (uid.isBlank()) return
+        res.header("ig-set-x-mid")?.takeIf { it.isNotBlank() }?.let { midCache[uid] = it }
+        res.header("x-ig-set-www-claim")?.takeIf { it.isNotBlank() }?.let { claimCache[uid] = it }
+    }
+
+    fun executeMobileGet(
+        client: OkHttpClient,
+        auth: Igt2Auth,
+        url: String,
+        userAgent: String = MOBILE_USER_AGENT
+    ): Pair<Int, String> {
+        val req = Request.Builder()
+            .url(url)
+            .headers(getMobileHeaders(auth, userAgent))
+            .get()
+            .build()
+        return try {
+            client.newCall(req).execute().use { res ->
+                captureSessionHeaders(auth.userId, res)
+                Pair(res.code, res.body?.string()?.trim().orEmpty())
+            }
+        } catch (e: Exception) {
+            Pair(0, "{\"status\":\"fail\",\"message\":\"${e.message}\"}")
+        }
+    }
+
+    fun executeMobilePost(
+        client: OkHttpClient,
+        auth: Igt2Auth,
+        url: String,
+        params: Map<String, String>,
+        userAgent: String = MOBILE_USER_AGENT
+    ): Pair<Int, String> {
+        val form = FormBody.Builder()
+        params.forEach { (k, v) -> form.add(k, v) }
+        val req = Request.Builder()
+            .url(url)
+            .headers(getMobileHeaders(auth, userAgent))
+            .post(form.build())
+            .build()
+        return try {
+            client.newCall(req).execute().use { res ->
+                captureSessionHeaders(auth.userId, res)
+                Pair(res.code, res.body?.string()?.trim().orEmpty())
+            }
+        } catch (e: Exception) {
+            Pair(0, "{\"status\":\"fail\",\"message\":\"${e.message}\"}")
+        }
+    }
+
+    // ================= 4. CHECK LIVE BẰNG MOBILE TOKEN API =================
 
     data class IgCookieInfo(
         val isLive: Boolean,
         val username: String = "",
         val userId: String = "",
-        val errorMessage: String? = null
+        val errorMessage: String? = null,
+        val fullName: String = "",
+        val biography: String = "",
+        val profilePicUrl: String = "",
+        val email: String = "",
+        val phoneNumber: String = "",
+        val rawJson: String = ""
     )
 
-    // ================= 1. HÀM CHECK COOKIE IG (check_cookie_ig) =================
     fun checkCookieIg(client: OkHttpClient, cookie: String): IgCookieInfo {
-        val url = "https://www.instagram.com/api/v1/accounts/edit/web_form_data/"
-        val headers = Headers.Builder()
-            .add("x-ig-app-id", "936619743392459")
-            .add("x-requested-with", "XMLHttpRequest")
-            .add("referer", "https://www.instagram.com/accounts/edit/")
-            .add("cookie", cookie)
-            .add("user-agent", USER_AGENT)
-            .add("sec-ch-ua", SEC_CH_UA)
-            .build()
-        val req = Request.Builder().url(url).headers(headers).get().build()
-        try {
-            client.newCall(req).execute().use { res ->
-                val body = res.body?.string() ?: ""
-                val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
-                val formData = json.optJSONObject("form_data")
-                if (formData != null && formData.has("username")) {
-                    val username = formData.optString("username", "")
-                    if (username.isNotBlank()) {
-                        val dsMatch = Pattern.compile("ds_user_id=(\\d+)").matcher(cookie)
-                        val uid = if (dsMatch.find()) dsMatch.group(1) else formData.optString("id", "")
-                        return IgCookieInfo(isLive = true, username = username, userId = uid ?: "")
-                    }
-                }
-                val msg = json.optString("message", "")
-                if (body.contains("checkpoint_required") || msg.contains("checkpoint")) {
-                    return IgCookieInfo(isLive = false, errorMessage = "Tài khoản dính Checkpoint Instagram")
-                }
-                if (body.contains("login_required") || msg.contains("login_required")) {
-                    return IgCookieInfo(isLive = false, errorMessage = "Cookie DIE / Yêu cầu đăng nhập")
-                }
-                val errMsg = if (msg.isNotBlank()) msg else "Cookie không hợp lệ hoặc tài khoản bị giới hạn"
-                return IgCookieInfo(isLive = false, errorMessage = errMsg)
+        val auth = cookieOrTokenToIgt2(cookie)
+        if (!auth.isValid) {
+            return IgCookieInfo(false, errorMessage = "Cookie/Token thiếu ds_user_id hoặc sessionid")
+        }
+
+        val (code, body) = executeMobileGet(client, auth, "$API_BASE/accounts/current_user/?edit=true")
+        if (code == 0) {
+            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Lỗi kết nối mạng/Proxy", rawJson = body)
+        }
+
+        val lower = body.lowercase()
+        if (lower.contains("challenge_required") || lower.contains("checkpoint_required")) {
+            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Dính Checkpoint / Xác minh danh tính", rawJson = body)
+        }
+        if (lower.contains("login_required") || lower.contains("user_has_logged_out") || code == 401) {
+            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Token/Cookie DIE hoặc đã đăng xuất", rawJson = body)
+        }
+        if (lower.contains("suspended") || lower.contains("disabled")) {
+            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Tài khoản bị khóa / đình chỉ", rawJson = body)
+        }
+        if (lower.contains("sorry, this content isn't available")) {
+            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Token bị từ chối (content unavailable)", rawJson = body)
+        }
+
+        return try {
+            val json = JSONObject(body)
+            val userObj = json.optJSONObject("user")
+            if (code == 200 && userObj != null) {
+                val uname = userObj.optString("username", "")
+                val pk = userObj.optString("pk", auth.userId).ifBlank { auth.userId }
+                IgCookieInfo(
+                    isLive = true,
+                    username = uname,
+                    userId = pk,
+                    fullName = userObj.optString("full_name", ""),
+                    biography = userObj.optString("biography", ""),
+                    profilePicUrl = userObj.optString("profile_pic_url", ""),
+                    email = userObj.optString("email", ""),
+                    phoneNumber = userObj.optString("phone_number", ""),
+                    rawJson = body
+                )
+            } else {
+                val msg = json.optString("message", "").ifBlank { "HTTP $code: Tài khoản không hoạt động" }
+                IgCookieInfo(false, userId = auth.userId, errorMessage = msg, rawJson = body)
             }
         } catch (e: Exception) {
-            return IgCookieInfo(isLive = false, errorMessage = e.message ?: "Lỗi kết nối kiểm tra Cookie")
+            IgCookieInfo(false, userId = auth.userId, errorMessage = "Lỗi phân tích JSON: ${e.message}", rawJson = body)
         }
     }
 
-    // ================= TRÍCH XUẤT TOKENS (fb_dtsg, lsd, jazoest) =================
-    data class IgPageTokens(val dtsg: String, val lsd: String, val jazoest: String)
+    // Giữ stub tương thích cho các chỗ cũ còn gọi extractPageTokens (không còn cào web)
+    data class PageTokens(val dtsg: String, val lsd: String, val jazoest: String)
 
     fun extractPageTokens(
         client: OkHttpClient,
         cookie: String,
-        targetUrl: String = "https://www.instagram.com/",
+        targetUrl: String = "https://i.instagram.com/",
         cachedDtsg: String? = null,
         cachedLsd: String? = null
-    ): IgPageTokens {
-        var fbDtsg = cachedDtsg?.takeIf { it.isNotBlank() } ?: ""
-        var lsd = cachedLsd?.takeIf { it.isNotBlank() } ?: ""
-        var jazoest = "26328"
+    ): PageTokens = PageTokens(cachedDtsg.orEmpty(), cachedLsd.orEmpty(), "")
 
-        val req = Request.Builder()
-            .url(if (targetUrl.isNotBlank()) targetUrl else "https://www.instagram.com/")
-            .header("User-Agent", USER_AGENT)
-            .header("Sec-Ch-Ua", SEC_CH_UA)
-            .header("Sec-Ch-Ua-Mobile", "?0")
-            .header("Sec-Ch-Ua-Platform", "\"Windows\"")
-            .header("Cookie", cookie)
-            .get()
-            .build()
-        try {
-            client.newCall(req).execute().use { res ->
-                val html = res.body?.string() ?: ""
+    // ================= 5. FOLLOW / LIKE / COMMENT MOBILE APP API =================
 
-                // 1. Trích xuất lsd
-                val lsdPatterns = listOf(
-                    Pattern.compile("""\["LSD",\s*\[\],\s*\{"token":"([^"]+)""""),
-                    Pattern.compile(""""LSD",\s*\[\],\s*\{"token":"([^"]+)""""),
-                    Pattern.compile("""name="lsd"\s+value="([^"]+)""""),
-                    Pattern.compile(""""lsd":\s*\{"token":"([^"]+)"""")
-                )
-                for (p in lsdPatterns) {
-                    val m = p.matcher(html)
-                    if (m.find()) {
-                        val token = m.group(1)
-                        if (!token.isNullOrBlank()) {
-                            lsd = token
-                            break
-                        }
-                    }
-                }
-
-                // 2. Trích xuất fb_dtsg
-                val dtsgPatterns = listOf(
-                    Pattern.compile("""\["DTSGInitialData",\s*\[\],\s*\{"token":"([^"]+)""""),
-                    Pattern.compile(""""DTSGInitData":\s*\{"token":"([^"]+)""""),
-                    Pattern.compile(""""dtsg":\s*\{"token":"([^"]+)""""),
-                    Pattern.compile("""name="fb_dtsg"\s+value="([^"]+)""""),
-                    Pattern.compile(""""token":"(AQ[^"]+)"""")
-                )
-                for (p in dtsgPatterns) {
-                    val m = p.matcher(html)
-                    if (m.find()) {
-                        val token = m.group(1)
-                        if (!token.isNullOrBlank()) {
-                            fbDtsg = token
-                            break
-                        }
-                    }
-                }
-
-                val jazoestMatch = Pattern.compile("""name="jazoest"\s+value="(\d+)"""").matcher(html)
-                if (jazoestMatch.find()) jazoest = jazoestMatch.group(1) ?: jazoest
-            }
-        } catch (_: Exception) {}
-
-        return IgPageTokens(fbDtsg, lsd, jazoest)
-    }
-
-    private fun getCsrfToken(cookie: String): String {
-        val m = Pattern.compile("csrftoken=([^;]+)").matcher(cookie)
-        return if (m.find()) m.group(1) ?: "missing" else "missing"
-    }
-
-    private fun getActorId(cookie: String): String {
-        val m = Pattern.compile("ds_user_id=(\\d+)").matcher(cookie)
-        return if (m.find()) m.group(1) ?: "0" else "0"
-    }
-
-    // ================= 2. HÀM FOLLOW (GraphQL Query Chuẩn Meta Web) =================
     fun follow(
         client: OkHttpClient,
         cookie: String = "",
@@ -229,69 +374,37 @@ object IgTaToolClient {
         userId: String? = null,
         rawCookie: String = cookie
     ): String {
-        if (targetId.isBlank()) return "{\"status\": \"error\", \"message\": \"Lỗi Target ID\"}"
-        val effectiveCookie = if (rawCookie.isNotBlank()) rawCookie else cookie
-        val decodedCookie = try { URLDecoder.decode(effectiveCookie, "UTF-8") } catch (_: Exception) { effectiveCookie }
-        val tokens = extractPageTokens(client, decodedCookie, "https://www.instagram.com/", cachedDtsg, cachedLsd)
-        if (tokens.dtsg.isBlank() || tokens.lsd.isBlank()) {
-            return "{\"status\": \"error\", \"message\": \"Không lấy được fb_dtsg/lsd của Instagram\"}"
+        val effectiveInput = if (rawCookie.isNotBlank()) rawCookie else cookie
+        val auth = cookieOrTokenToIgt2(effectiveInput)
+        if (!auth.isValid) {
+            return "{\"status\":\"fail\",\"message\":\"Token/Cookie không hợp lệ\"}"
         }
-        val csrftoken = getCsrfToken(decodedCookie)
-        val actorId = userId?.takeIf { it.isNotBlank() } ?: getActorId(decodedCookie)
-        val avId = if (actorId.isNotBlank() && actorId != "0") {
-            if (!actorId.startsWith("178414")) "178414$actorId" else actorId
-        } else actorId
 
-        val docIds = listOf("9740159112729312", "9663809173698092", "26508036048874888")
-        var lastResult = ""
-
-        for (docId in docIds) {
-            val variables = JSONObject().apply {
-                put("target_user_id", targetId)
-            }
-            val formBody = FormBody.Builder()
-                .add("av", avId)
-                .add("__user", actorId)
-                .add("fb_dtsg", tokens.dtsg)
-                .add("jazoest", tokens.jazoest)
-                .add("lsd", tokens.lsd)
-                .add("doc_id", docId)
-                .add("variables", variables.toString())
-                .build()
-
-            val reqHeaders = getIgHeaders(decodedCookie, csrftoken, tokens.lsd, if (profileUrl.isNotBlank()) profileUrl else "https://www.instagram.com/")
-                .newBuilder()
-                .add("x-fb-friendly-name", "usePolarisFollowMutation")
-                .build()
-
-            val targetEndpoint = if (docId == "26508036048874888") "https://www.instagram.com/api/graphql" else "https://www.instagram.com/graphql/query"
-
-            val req = Request.Builder()
-                .url(targetEndpoint)
-                .headers(reqHeaders)
-                .post(formBody)
-                .build()
-
-            try {
-                val resBody = client.newCall(req).execute().use { res ->
-                    res.body?.string()?.trim() ?: ""
-                }
-                lastResult = resBody
-                if (resBody.isNotBlank() && (resBody.contains("\"following\":true") || resBody.contains("xdt_create_friendship") || resBody.contains("\"status\":\"ok\""))) {
-                    return resBody
-                }
-                // Nếu bị lỗi 1357004 hoặc rỗng, thử tiếp docId tiếp theo
-                if (!resBody.contains("1357004") && resBody.isNotBlank()) {
-                    return resBody
-                }
-            } catch (e: Exception) {
-                lastResult = "{\"status\": \"error\", \"message\": \"${e.message}\"}"
-            }
+        var uid = targetId.trim()
+        if (uid.isBlank() || !uid.all { it.isDigit() }) {
+            val lookupSource = profileUrl.ifBlank { uid }
+            uid = extractTargetIdFromUrl(client, effectiveInput, lookupSource) ?: ""
         }
-        return if (lastResult.isNotBlank()) lastResult else "{\"status\": \"error\", \"message\": \"Phản hồi rỗng từ Instagram\"}"
+        if (uid.isBlank() || !uid.all { it.isDigit() }) {
+            return "{\"status\":\"fail\",\"message\":\"Không tìm thấy Target User ID\"}"
+        }
+
+        val dev = getDeviceIdsForUid(auth.userId)
+        val (_, body) = executeMobilePost(
+            client = client,
+            auth = auth,
+            url = "$API_BASE/friendships/create/$uid/",
+            params = mapOf(
+                "user_id" to uid,
+                "_uid" to auth.userId,
+                "_uuid" to dev.deviceId,
+                "device_id" to dev.androidId,
+                "radio_type" to "wifi-none"
+            )
+        )
+        return body
     }
 
-    // ================= 3. HÀM TYM / LIKE (tym trong Python) =================
     fun tym(
         client: OkHttpClient,
         cookie: String = "",
@@ -302,109 +415,41 @@ object IgTaToolClient {
         userId: String? = null,
         rawCookie: String = cookie
     ): String {
-        if (mediaId.isBlank()) return "{\"status\": \"error\", \"message\": \"Lỗi Media ID\"}"
-        val effectiveCookie = if (rawCookie.isNotBlank()) rawCookie else cookie
-        val decodedCookie = try { URLDecoder.decode(effectiveCookie, "UTF-8") } catch (_: Exception) { effectiveCookie }
-        val csrftoken = getCsrfToken(decodedCookie)
-        val actorId = userId?.takeIf { it.isNotBlank() } ?: getActorId(decodedCookie)
-        val avId = if (actorId.isNotBlank() && actorId != "0") {
-            if (!actorId.startsWith("178414")) "178414$actorId" else actorId
-        } else actorId
-
-        // 1. Ưu tiên hàng đầu: REST API Web Like chuẩn của Instagram (/api/v1/web/likes/{mediaId}/like/)
-        try {
-            val restReq = Request.Builder()
-                .url("https://www.instagram.com/api/v1/web/likes/$mediaId/like/")
-                .header("User-Agent", USER_AGENT)
-                .header("X-CSRFToken", csrftoken)
-                .header("X-Instagram-AJAX", "1006309104")
-                .header("X-Requested-With", "XMLHttpRequest")
-                .header("X-IG-App-ID", "936619743392459")
-                .header("X-ASBD-ID", "129477")
-                .header("Referer", if (linkJob.isNotBlank()) linkJob else "https://www.instagram.com/")
-                .header("Cookie", decodedCookie)
-                .post(FormBody.Builder().build())
-                .build()
-
-            val restRes = client.newCall(restReq).execute().use { res ->
-                res.body?.string()?.trim() ?: ""
-            }
-            if (restRes.isNotBlank() && (restRes.contains("\"status\":\"ok\"") || restRes.contains("\"status\": \"ok\"") || restRes.contains("\"viewer_has_liked\":true"))) {
-                return restRes
-            }
-        } catch (_: Exception) {}
-
-        // 2. Fallback: GraphQL Like (Doc ID 9595477160535898 hoặc 27182485238052618)
-        val tokens = extractPageTokens(client, decodedCookie, if (linkJob.isNotBlank()) linkJob else "https://www.instagram.com/", cachedDtsg, cachedLsd)
-        if (tokens.dtsg.isBlank() || tokens.lsd.isBlank()) {
-            return "{\"status\": \"error\", \"message\": \"Không lấy được fb_dtsg/lsd của Instagram\"}"
+        val effectiveInput = if (rawCookie.isNotBlank()) rawCookie else cookie
+        val auth = cookieOrTokenToIgt2(effectiveInput)
+        if (!auth.isValid) {
+            return "{\"status\":\"fail\",\"message\":\"Token/Cookie không hợp lệ\"}"
         }
 
-        val graphConfigs = listOf(
-            Pair("9595477160535898", JSONObject().apply {
-                put("media_id", mediaId)
-                put("container_module", "feed_timeline")
-            }),
-            Pair("27182485238052618", JSONObject().apply {
-                put("input", JSONObject().apply {
-                    put("actor_id", actorId)
-                    put("client_mutation_id", Random.nextInt(1000000, 9999999).toString())
-                    put("container_module", "single_post")
-                    put("media_id", mediaId)
-                })
-            })
+        var mid = mediaId.trim().substringBefore("_")
+        if (mid.isBlank() || !mid.all { it.isDigit() }) {
+            val sc = extractShortcode(linkJob) ?: extractShortcode(mediaId)
+            if (!sc.isNullOrBlank()) {
+                mid = shortcodeToMediaId(sc) ?: mid
+            }
+        }
+        if (mid.isBlank() || !mid.all { it.isDigit() }) {
+            return "{\"status\":\"fail\",\"message\":\"Không tìm thấy Media ID để Like\"}"
+        }
+
+        val dev = getDeviceIdsForUid(auth.userId)
+        val (_, body) = executeMobilePost(
+            client = client,
+            auth = auth,
+            url = "$API_BASE/media/$mid/like/",
+            params = mapOf(
+                "media_id" to mid,
+                "_uid" to auth.userId,
+                "_uuid" to dev.deviceId,
+                "device_id" to dev.androidId,
+                "module_name" to "feed_timeline",
+                "d" to "0",
+                "radio_type" to "wifi-none"
+            )
         )
-
-        var lastResult = ""
-        for ((docId, vars) in graphConfigs) {
-            val formBody = FormBody.Builder()
-                .add("av", avId)
-                .add("__d", "www")
-                .add("__user", actorId)
-                .add("__a", "1")
-                .add("__req", "h")
-                .add("__hs", "20702.HYP:instagram_web_pkg.2.1...0")
-                .add("dpr", "1")
-                .add("__ccg", "EXCELLENT")
-                .add("__rev", "1046913831")
-                .add("__comet_req", "7")
-                .add("fb_dtsg", tokens.dtsg)
-                .add("jazoest", tokens.jazoest)
-                .add("lsd", tokens.lsd)
-                .add("fb_api_caller_class", "RelayModern")
-                .add("fb_api_req_friendly_name", "usePolarisLikeMediaXIGLikeMutation")
-                .add("server_timestamps", "true")
-                .add("doc_id", docId)
-                .add("variables", vars.toString())
-                .build()
-
-            val reqHeaders = getIgHeaders(decodedCookie, csrftoken, tokens.lsd, if (linkJob.isNotBlank()) linkJob else "https://www.instagram.com/")
-                .newBuilder()
-                .add("x-fb-friendly-name", "usePolarisLikeMediaXIGLikeMutation")
-                .build()
-
-            val req = Request.Builder()
-                .url("https://www.instagram.com/graphql/query")
-                .headers(reqHeaders)
-                .post(formBody)
-                .build()
-
-            try {
-                val resBody = client.newCall(req).execute().use { res ->
-                    res.body?.string()?.trim() ?: ""
-                }
-                lastResult = resBody
-                if (resBody.isNotBlank() && (resBody.contains("\"status\":\"ok\"") || resBody.contains("xdt_like_media") || resBody.contains("\"viewer_has_liked\":true"))) {
-                    return resBody
-                }
-            } catch (e: Exception) {
-                lastResult = "{\"status\": \"error\", \"message\": \"${e.message}\"}"
-            }
-        }
-        return if (lastResult.isNotBlank()) lastResult else "{\"status\": \"error\", \"message\": \"Phản hồi rỗng từ Instagram khi Tym\"}"
+        return body
     }
 
-    // ================= 4. HÀM COMMENT (cmt trong Python) =================
     fun cmt(
         client: OkHttpClient,
         cookie: String = "",
@@ -416,132 +461,149 @@ object IgTaToolClient {
         userId: String? = null,
         rawCookie: String = cookie
     ): String {
-        if (mediaId.isBlank()) return "{\"status\": \"error\", \"message\": \"Lỗi Media ID\"}"
-        val effectiveCookie = if (rawCookie.isNotBlank()) rawCookie else cookie
-        val decodedCookie = try { URLDecoder.decode(effectiveCookie, "UTF-8") } catch (_: Exception) { effectiveCookie }
-        val tokens = extractPageTokens(client, decodedCookie, if (linkJob.isNotBlank()) linkJob else "https://www.instagram.com/", cachedDtsg, cachedLsd)
-        if (tokens.dtsg.isBlank() || tokens.lsd.isBlank()) {
-            return "{\"status\": \"error\", \"message\": \"Không lấy được fb_dtsg/lsd của Instagram\"}"
+        val effectiveInput = if (rawCookie.isNotBlank()) rawCookie else cookie
+        val auth = cookieOrTokenToIgt2(effectiveInput)
+        if (!auth.isValid) {
+            return "{\"status\":\"fail\",\"message\":\"Token/Cookie không hợp lệ\"}"
         }
-        val csrftoken = getCsrfToken(decodedCookie)
-        val actorId = userId?.takeIf { it.isNotBlank() } ?: getActorId(decodedCookie)
-        val avId = if (actorId.isNotBlank() && actorId != "0") {
-            if (!actorId.startsWith("178414")) "178414$actorId" else actorId
-        } else actorId
 
-        val variables = JSONObject().apply {
-            val connArray = org.json.JSONArray().apply {
-                put("client:root:__PolarisPostComments__xdt_api__v1__media__media_id__comments__connection_connection(data:{},media_id:\"$mediaId\",sort_order:\"popular\")")
+        var mid = mediaId.trim().substringBefore("_")
+        if (mid.isBlank() || !mid.all { it.isDigit() }) {
+            val sc = extractShortcode(linkJob) ?: extractShortcode(mediaId)
+            if (!sc.isNullOrBlank()) {
+                mid = shortcodeToMediaId(sc) ?: mid
             }
-            put("connections", connArray)
-            put("data", JSONObject().apply {
-                put("comment_text", text)
-                put("media_id", mediaId)
-            })
         }
-        val formBody = FormBody.Builder()
-            .add("av", avId)
-            .add("__d", "www")
-            .add("__user", actorId)
-            .add("__a", "1")
-            .add("__req", "10")
-            .add("__hs", "20702.HYP:instagram_web_pkg.2.1...0")
-            .add("dpr", "1")
-            .add("__ccg", "EXCELLENT")
-            .add("__rev", "1046917461")
-            .add("__comet_req", "7")
-            .add("fb_dtsg", tokens.dtsg)
-            .add("jazoest", tokens.jazoest)
-            .add("lsd", tokens.lsd)
-            .add("fb_api_caller_class", "RelayModern")
-            .add("fb_api_req_friendly_name", "PolarisPostCommentInputRevampedMutation")
-            .add("server_timestamps", "true")
-            .add("doc_id", "27261905640092552")
-            .add("variables", variables.toString())
-            .build()
+        if (mid.isBlank() || !mid.all { it.isDigit() }) {
+            return "{\"status\":\"fail\",\"message\":\"Không tìm thấy Media ID để Comment\"}"
+        }
 
-        val reqHeaders = getIgHeaders(decodedCookie, csrftoken, tokens.lsd, if (linkJob.isNotBlank()) linkJob else "https://www.instagram.com/")
-            .newBuilder()
-            .add("x-fb-friendly-name", "PolarisPostCommentInputRevampedMutation")
-            .build()
-
-        val endpoints = listOf(
-            "https://www.instagram.com/graphql/query",
-            "https://www.instagram.com/api/graphql"
+        val dev = getDeviceIdsForUid(auth.userId)
+        val (_, body) = executeMobilePost(
+            client = client,
+            auth = auth,
+            url = "$API_BASE/media/$mid/comment/",
+            params = mapOf(
+                "comment_text" to text,
+                "_uid" to auth.userId,
+                "_uuid" to dev.deviceId,
+                "device_id" to dev.androidId,
+                "radio_type" to "wifi-none"
+            )
         )
-        var lastResult = ""
-        for (ep in endpoints) {
-            val req = Request.Builder()
-                .url(ep)
-                .headers(reqHeaders)
-                .post(formBody)
-                .build()
-            try {
-                val resBody = client.newCall(req).execute().use { res ->
-                    res.body?.string()?.trim() ?: ""
-                }
-                lastResult = resBody
-                if (resBody.isNotBlank() && (resBody.contains("\"status\":\"ok\"") || resBody.contains("xdt_comment") || resBody.contains("\"id\":"))) {
-                    return resBody
-                }
-                if (!resBody.contains("1357004") && resBody.isNotBlank()) {
-                    return resBody
-                }
-            } catch (e: Exception) {
-                lastResult = "{\"status\": \"error\", \"message\": \"${e.message}\"}"
-            }
-        }
-        return if (lastResult.isNotBlank()) lastResult else "{\"status\": \"error\", \"message\": \"Phản hồi rỗng từ Instagram\"}"
+        return body
     }
 
-    // ================= 5. TRÍCH XUẤT TARGET ID (CHO FOLLOW) =================
+    // ================= 6. RESOLVE USERNAME -> USER ID (PK) BẰNG MOBILE API =================
+
     fun extractTargetIdFromUrl(client: OkHttpClient, cookie: String, targetUrl: String): String? {
-        val req = Request.Builder()
-            .url(targetUrl)
-            .header("User-Agent", USER_AGENT)
-            .header("Cookie", cookie)
-            .get()
-            .build()
+        val clean = targetUrl.trim().trim('/')
+        if (clean.isBlank()) return null
+        if (clean.all { it.isDigit() }) return clean
+
+        val username = clean
+            .substringBefore("?")
+            .substringAfterLast("/")
+            .removePrefix("@")
+            .trim()
+        if (username.isBlank()) return null
+        if (username.all { it.isDigit() }) return username
+
+        val auth = cookieOrTokenToIgt2(cookie)
+        if (!auth.isValid) return null
+
+        val (code, body) = executeMobileGet(client, auth, "$API_BASE/users/$username/usernameinfo/")
+        if (code != 200 || body.isBlank()) return null
         return try {
-            client.newCall(req).execute().use { res ->
-                val html = res.body?.string() ?: ""
-                var m = Pattern.compile("\"profile_id\":\"(\\d+)\"").matcher(html)
-                if (m.find()) return m.group(1)
-                m = Pattern.compile("\"user_id\":\"(\\d+)\"").matcher(html)
-                if (m.find()) return m.group(1)
-                m = Pattern.compile("profilePage_(\\d+)").matcher(html)
-                if (m.find()) return m.group(1)
-                null
-            }
+            val userObj = JSONObject(body).optJSONObject("user") ?: return null
+            userObj.optString("pk", "").ifBlank { userObj.optString("id", "") }.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
             null
         }
     }
 
-    // ================= 6. HÀM PHÂN TÍCH KẾT QUẢ CHO CÁC RUNNER =================
+    fun extractShortcode(url: String): String? {
+        val m = Pattern.compile("/(?:p|reel|tv|reels)/([A-Za-z0-9_-]+)").matcher(url)
+        return if (m.find()) m.group(1) else null
+    }
+
+    fun shortcodeToMediaId(shortcode: String): String? {
+        if (shortcode.isBlank()) return null
+        var id = BigInteger.ZERO
+        val base = BigInteger.valueOf(64)
+        for (c in shortcode) {
+            val idx = ALPHABET.indexOf(c)
+            if (idx == -1) return null
+            id = id.multiply(base).add(BigInteger.valueOf(idx.toLong()))
+        }
+        return id.toString()
+    }
+
+    // ================= 7. PHÂN TÍCH KẾT QUẢ MOBILE APP API =================
+
     data class ParseResult(val isSuccess: Boolean, val message: String? = null)
 
+    private fun detectCommonError(rawBody: String): String? {
+        val lower = rawBody.lowercase()
+        return when {
+            lower.contains("feedback_required") -> "Chặn tính năng (feedback_required)"
+            lower.contains("checkpoint_required") || lower.contains("challenge_required") -> "Dính Checkpoint Instagram"
+            lower.contains("login_required") || lower.contains("user_has_logged_out") -> "Token/Cookie DIE (login_required)"
+            lower.contains("sorry, this content isn't available") -> "Instagram từ chối nội dung"
+            else -> null
+        }
+    }
+
     fun parseFollowResponseV2(rawBody: String): ParseResult {
-        if (rawBody.contains("\"following\":true") || rawBody.contains("xdt_create_friendship") || rawBody.contains("\"status\":\"ok\"") || rawBody.contains("\"status\": \"ok\"")) {
+        detectCommonError(rawBody)?.let { return ParseResult(false, it) }
+        try {
+            val json = JSONObject(rawBody)
+            val fs = json.optJSONObject("friendship_status")
+            if (fs != null) {
+                if (fs.optBoolean("following", false) || fs.optBoolean("outgoing_request", false)) {
+                    return ParseResult(true)
+                }
+            }
+            if (json.optString("status") == "ok" && fs == null) {
+                return ParseResult(true)
+            }
+            val msg = json.optString("message", "")
+            if (msg.isNotBlank()) return ParseResult(false, msg)
+        } catch (_: Exception) {
+        }
+        if (rawBody.contains("\"following\":true") || rawBody.contains("\"outgoing_request\":true") || rawBody.contains("xdt_create_friendship")) {
             return ParseResult(true)
         }
-        val msg = try { JSONObject(rawBody).optString("message", "") } catch (_: Exception) { "" }
-        return ParseResult(false, if (msg.isNotBlank()) msg else "Lỗi gửi Follow")
+        return ParseResult(false, "Follow thất bại (following=false)")
     }
 
     fun parseTymResponseV2(rawBody: String): ParseResult {
-        if (rawBody.contains("\"status\":\"ok\"") || rawBody.contains("\"status\": \"ok\"") || rawBody.contains("xdt_like_media") || rawBody.contains("\"viewer_has_liked\":true")) {
+        detectCommonError(rawBody)?.let { return ParseResult(false, it) }
+        try {
+            val json = JSONObject(rawBody)
+            if (json.optString("status") == "ok") return ParseResult(true)
+            val msg = json.optString("message", "")
+            if (msg.isNotBlank()) return ParseResult(false, msg)
+        } catch (_: Exception) {
+        }
+        if (rawBody.contains("\"status\":\"ok\"") || rawBody.contains("\"status\": \"ok\"") || rawBody.contains("\"viewer_has_liked\":true")) {
             return ParseResult(true)
         }
-        val msg = try { JSONObject(rawBody).optString("message", "") } catch (_: Exception) { "" }
-        return ParseResult(false, if (msg.isNotBlank()) msg else "Lỗi gửi Tym")
+        return ParseResult(false, "Like thất bại")
     }
 
     fun parseCmtResponseV2(rawBody: String): ParseResult {
-        if (rawBody.contains("\"status\":\"ok\"") || rawBody.contains("\"status\": \"ok\"") || rawBody.contains("xdt_comment") || rawBody.contains("\"id\":")) {
+        detectCommonError(rawBody)?.let { return ParseResult(false, it) }
+        try {
+            val json = JSONObject(rawBody)
+            if (json.optString("status") == "ok" || json.has("comment")) return ParseResult(true)
+            val msg = json.optString("message", "")
+            if (msg.isNotBlank()) return ParseResult(false, msg)
+        } catch (_: Exception) {
+        }
+        if (rawBody.contains("\"status\":\"ok\"") || rawBody.contains("\"status\": \"ok\"") || rawBody.contains("\"id\":")) {
             return ParseResult(true)
         }
-        val msg = try { JSONObject(rawBody).optString("message", "") } catch (_: Exception) { "" }
-        return ParseResult(false, if (msg.isNotBlank()) msg else "Lỗi gửi Comment")
+        return ParseResult(false, "Comment thất bại")
     }
 }

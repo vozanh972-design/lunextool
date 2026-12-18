@@ -173,12 +173,14 @@ fun InstagramCookieBottomSheet(
 
                         val lines = rawInput.lines().map { it.trim() }.filter { it.isNotBlank() }
                         val hasValidCookieLine = lines.any { line ->
-                            val rawCookie = if (line.contains("|")) line.substring(0, line.lastIndexOf("|")).trim() else line
-                            rawCookie.contains("sessionid") && rawCookie.contains("ds_user_id") && rawCookie.contains("csrftoken")
+                            val lastPipe = line.lastIndexOf("|")
+                            val maybeProxy = if (lastPipe >= 0) line.substring(lastPipe + 1).trim() else ""
+                            val rawCookie = if (lastPipe >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) line.substring(0, lastPipe).trim() else line
+                            IgTaToolClient.isValidCookieOrToken(rawCookie)
                         }
 
                         if (!hasValidCookieLine) {
-                            val msg = "Cookie thiếu các trường bắt buộc (cần có sessionid, ds_user_id, csrftoken)"
+                            val msg = "Thiếu Cookie hợp lệ (sessionid, ds_user_id) hoặc Token Bearer IGT:2"
                             statusMessage = msg
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                             return@Button
@@ -195,30 +197,31 @@ fun InstagramCookieBottomSheet(
                                 for (line in lines) {
                                     var rawCookie = ""
                                     var proxyStr: String? = null
-                                    if (line.contains("|")) {
-                                        val lastPipeIndex = line.lastIndexOf("|")
+                                    val lastPipeIndex = line.lastIndexOf("|")
+                                    val maybeProxy = if (lastPipeIndex >= 0) line.substring(lastPipeIndex + 1).trim() else ""
+                                    if (lastPipeIndex >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) {
                                         rawCookie = line.substring(0, lastPipeIndex).trim()
-                                        proxyStr = line.substring(lastPipeIndex + 1).trim().takeIf { it.isNotBlank() }
+                                        proxyStr = maybeProxy.takeIf { it.isNotBlank() }
                                     } else {
                                         rawCookie = line
                                     }
 
-                                    if (!rawCookie.contains("sessionid") || !rawCookie.contains("ds_user_id") || !rawCookie.contains("csrftoken")) {
+                                    if (!IgTaToolClient.isValidCookieOrToken(rawCookie)) {
                                         continue
                                     }
+                                    val normalizedToken = IgTaToolClient.cookieOrTokenToIgt2(rawCookie).token.ifBlank { rawCookie }
 
                                     val client = IgTaToolClient.buildClient(proxyStr)
-                                    val info = IgTaToolClient.checkCookieIg(client, rawCookie)
+                                    val info = IgTaToolClient.checkCookieIg(client, normalizedToken)
 
                                     if (info.isLive && info.username.isNotBlank()) {
                                         val tokens = IgTaToolClient.extractPageTokens(
                                             client = client,
-                                            cookie = rawCookie,
-                                            targetUrl = "https://www.instagram.com/"
+                                            cookie = normalizedToken
                                         )
                                         val dev = InstagramApiClient.getDeviceProfileFor(info.userId)
                                         val pic = try {
-                                            InstagramApiClient.fetchProfilePic(info.username, rawCookie, proxyStr)
+                                            InstagramApiClient.fetchProfilePic(info.username, normalizedToken, proxyStr)
                                         } catch (_: Exception) { null }
 
                                         withContext(Dispatchers.Main) {
@@ -227,7 +230,7 @@ fun InstagramCookieBottomSheet(
                                                 InstagramAccount(
                                                     username = info.username,
                                                     userId = info.userId,
-                                                    cookie = rawCookie,
+                                                    cookie = normalizedToken,
                                                     userAgent = dev.userAgent,
                                                     proxy = proxyStr.orEmpty(),
                                                     fullName = info.username,

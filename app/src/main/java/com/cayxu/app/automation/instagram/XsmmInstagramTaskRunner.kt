@@ -88,10 +88,21 @@ class XsmmInstagramTaskRunner(
         }
 
         fun extractTokensFromCookie(cookie: String): Map<String, String> {
-            return cookie.split(";").mapNotNull {
+            val map = mutableMapOf<String, String>()
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(cookie)
+            if (auth.userId.isNotBlank()) map["ds_user_id"] = auth.userId
+            if (auth.sessionId.isNotBlank()) map["sessionid"] = auth.sessionId
+            if (auth.csrfToken.isNotBlank()) map["csrftoken"] = auth.csrfToken
+            if (auth.token.isNotBlank()) map["token"] = auth.token
+            cookie.split(";").forEach {
                 val idx = it.indexOf("=")
-                if (idx > 0) it.substring(0, idx).trim() to it.substring(idx + 1).trim() else null
-            }.toMap()
+                if (idx > 0) {
+                    val k = it.substring(0, idx).trim()
+                    val v = it.substring(idx + 1).trim()
+                    if (k.isNotBlank() && !map.containsKey(k)) map[k] = v
+                }
+            }
+            return map
         }
 
         fun buildClient(proxyStr: String?): OkHttpClient {
@@ -539,35 +550,6 @@ class XsmmInstagramTaskRunner(
         account.userId = resolvedId
         tokenMap["username"] = resolvedUser
         tokenMap["userId"] = resolvedId
-
-        // Nếu đã có sẵn fbDtsg và lsd hợp lệ -> Tái sử dụng
-        if (!account.fbDtsg.isNullOrBlank() && !account.lsd.isNullOrBlank()) {
-            tokenMap["fb_dtsg"] = account.fbDtsg!!
-            tokenMap["lsd"] = account.lsd!!
-            return Pair(true, tokenMap)
-        }
-
-        val pageTokens = IgTaToolClient.extractPageTokens(
-            client = client,
-            cookie = account.cookie,
-            targetUrl = "https://www.instagram.com/",
-            cachedDtsg = account.fbDtsg,
-            cachedLsd = account.lsd
-        )
-        if (pageTokens.dtsg.isNotBlank()) {
-            account.fbDtsg = pageTokens.dtsg
-            tokenMap["fb_dtsg"] = pageTokens.dtsg
-        } else if (!account.fbDtsg.isNullOrBlank()) {
-            tokenMap["fb_dtsg"] = account.fbDtsg!!
-        }
-
-        if (pageTokens.lsd.isNotBlank()) {
-            account.lsd = pageTokens.lsd
-            tokenMap["lsd"] = pageTokens.lsd
-        } else if (!account.lsd.isNullOrBlank()) {
-            tokenMap["lsd"] = account.lsd!!
-        }
-
         return Pair(true, tokenMap)
     }
 
@@ -672,11 +654,12 @@ class XsmmInstagramTaskRunner(
         val uidParam = account.userId.takeIf { it.isNotBlank() && it != "0" }
             ?: extractTokensFromCookie(account.cookie)["ds_user_id"]
             ?: account.username
+        val igt2Token = IgTaToolClient.cookieOrTokenToIgt2(account.cookie).token.ifBlank { account.cookie }
         val bodyObj = JSONObject().apply {
             put("type", type)
             put("task_id", JSONArray().apply { taskIds.forEach { put(it) } })
             put("uid", uidParam)
-            put("cookie_check", account.cookie)
+            put("cookie_check", igt2Token)
         }
         val body = bodyObj.toString().toRequestBody(JSON_TYPE)
         var attempt = 0

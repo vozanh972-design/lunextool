@@ -544,36 +544,37 @@ fun GolikeAddAccountBottomSheet(
                                 for (line in lines) {
                                     var rawCookie = ""
                                     var proxyStr: String? = null
-                                    if (line.contains("|")) {
-                                        val lastPipeIndex = line.lastIndexOf("|")
+                                    val lastPipeIndex = line.lastIndexOf("|")
+                                    val maybeProxy = if (lastPipeIndex >= 0) line.substring(lastPipeIndex + 1).trim() else ""
+                                    if (lastPipeIndex >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) {
                                         rawCookie = line.substring(0, lastPipeIndex).trim()
-                                        proxyStr = line.substring(lastPipeIndex + 1).trim().takeIf { it.isNotBlank() }
+                                        proxyStr = maybeProxy.takeIf { it.isNotBlank() }
                                     } else {
                                         rawCookie = line
                                     }
 
-                                    if (!rawCookie.contains("sessionid") || !rawCookie.contains("ds_user_id") || !rawCookie.contains("csrftoken")) {
+                                    if (!IgTaToolClient.isValidCookieOrToken(rawCookie)) {
                                         continue
                                     }
+                                    val normalizedToken = IgTaToolClient.cookieOrTokenToIgt2(rawCookie).token.ifBlank { rawCookie }
 
                                     val igClient = IgTaToolClient.buildClient(proxyStr)
-                                    val info = IgTaToolClient.checkCookieIg(igClient, rawCookie)
+                                    val info = IgTaToolClient.checkCookieIg(igClient, normalizedToken)
 
                                     if (info.isLive && info.username.isNotBlank()) {
                                         val tokens = IgTaToolClient.extractPageTokens(
                                             client = igClient,
-                                            cookie = rawCookie,
-                                            targetUrl = "https://www.instagram.com/"
+                                            cookie = normalizedToken
                                         )
                                         val dev = InstagramApiClient.getDeviceProfileFor(info.userId)
                                         val pic = try {
-                                            InstagramApiClient.fetchProfilePic(info.username, rawCookie, proxyStr)
+                                            InstagramApiClient.fetchProfilePic(info.username, normalizedToken, proxyStr)
                                         } catch (_: Exception) { null }
 
                                         val igAcc = InstagramAccount(
                                             username = info.username,
                                             userId = info.userId,
-                                            cookie = rawCookie,
+                                            cookie = normalizedToken,
                                             userAgent = dev.userAgent,
                                             proxy = proxyStr.orEmpty(),
                                             fullName = info.username,

@@ -1,30 +1,29 @@
 package com.cayxu.app.instagram
 
-import okhttp3.*
+import com.cayxu.app.automation.instagram.IgTaToolClient
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.Credentials
+import okhttp3.FormBody
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.security.cert.X509Certificate
+import java.net.URLDecoder
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.regex.Matcher
-import java.util.regex.Pattern
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
-import kotlin.random.Random
-import com.cayxu.app.util.NativeSecurity
-import com.cayxu.app.facebook.TotpGenerator
 
 /**
- * Client tương tác Instagram chuẩn 100% INSTAGRAM APP NATIVE (không lai tạp Instagram Web):
- * - Device Fingerprint Engine: Sinh cấu hình thiết bị Android App (Instagram 447.0.0.55.81 Android) riêng biệt cho từng acc dựa trên UID.
- * - InstagramSession: Lưu trữ cache Session chuẩn Instagram App REST API (Cookie, X-IG-App-ID, X-IG-Capabilities, X-IG-Connection-Type, X-CSRFToken).
- * - 100% App REST API: Đăng nhập (/api/v1/accounts/login/), 2FA (/api/v1/accounts/two_factor_login/), Lấy Avatar HD (/api/v1/users/{userId}/info/), Đổi Avatar (/api/v1/accounts/change_profile_picture/), Xóa Avatar (/api/v1/accounts/remove_profile_picture/), Follow (/api/v1/friendships/create/), Like (/api/v1/media/{mediaId}/like/), Comment (/api/v1/media/{mediaId}/comment/).
+ * Instagram Mobile App API Client (100% i.instagram.com/api/v1/ + Bearer IGT:2:...).
+ *
+ * - Tự động nhận cả `Bearer IGT:2:...` lẫn Cookie thường (`ds_user_id` + `sessionid`)
+ *   và âm thầm chuyển đổi Cookie -> `Bearer IGT:2:...` Token qua `IgTaToolClient`.
+ * - Loại bỏ hoàn toàn logic Web Chrome (`www.instagram.com`, `fb_dtsg`, `lsd`, `graphql`).
  */
 class InstagramApiClient(
     var cookie: String = "",
@@ -125,16 +124,11 @@ class InstagramApiClient(
     init {
         cookie = normalizeToIosCookie(cookie)
         val uid = if (cookie.isNotBlank()) extractActorId(cookie) else ""
-        if (userAgent.isBlank() || !userAgent.contains("Instagram")) {
-            val profile = getDeviceProfileFor(uid)
-            userAgent = profile.userAgent
+        if (userAgent.isBlank() || !userAgent.contains("Instagram", ignoreCase = true)) {
+            userAgent = getDeviceProfileFor(uid).userAgent
         }
     }
 
-    /**
-     * Khởi tạo hoặc lấy session đã cache cho instance này.
-     * Đảm bảo mọi token và header trình duyệt được nạp đủ 100% trước khi gửi bất kỳ request nào.
-     */
     fun ensureSession(): InstagramSession {
         currentSession?.let { return it }
         cookie = normalizeToIosCookie(cookie)
@@ -147,7 +141,7 @@ class InstagramApiClient(
     }
 
     // ============================================================================
-    // CÁC HÀM THAO TÁC THEO ĐÚNG INSTANCE ĐÃ CÓ SESSION (DÙNG CHO RUNNER & SCREEN)
+    // INSTANCE METHODS
     // ============================================================================
 
     fun follow(targetId: String, profileUrl: String = ""): IgActionResult {
@@ -166,15 +160,14 @@ class InstagramApiClient(
     }
 
     fun checkCookieIg(): CookieCheckResult {
-        val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
-        return checkCookieIg(cookie, proxyStr)
+        return checkCookieIg(cookie, proxyConfig?.toProxyString())
     }
 
     fun fetchUserInfo(): InstagramUserInfo {
         val session = ensureSession()
         val check = checkCookieIg()
         if (!check.isLive) {
-            throw IllegalStateException("Cookie DIE hoặc không hợp lệ")
+            throw IllegalStateException("Token/Cookie DIE hoặc không hợp lệ")
         }
         val pic = check.profilePicUrl.ifBlank { session.profilePicUrl }
         return InstagramUserInfo(
@@ -198,7 +191,7 @@ class InstagramApiClient(
             if (!targetName.startsWith("IG_")) targetName else ""
         }
         var pic = check.profilePicUrl
-        val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
+        val proxyStr = proxyConfig?.toProxyString()
         if ((pic.isBlank() || !pic.startsWith("http")) && finalUsername.isNotBlank()) {
             pic = fetchProfilePic(finalUsername, cookie, proxyStr) ?: ""
         }
@@ -234,17 +227,13 @@ class InstagramApiClient(
         actorId: String? = null
     ): Boolean {
         var finalId = targetIdOrUsername.trim().removePrefix("@")
-        val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
+        val proxyStr = proxyConfig?.toProxyString()
         if (!finalId.all { it.isDigit() }) {
             val resolved = resolveTargetUserId(profileUrl.ifBlank { finalId }, proxyStr)
-            if (!resolved.isNullOrBlank()) {
-                finalId = resolved
-            }
+            if (!resolved.isNullOrBlank()) finalId = resolved
         }
         val res = follow(finalId, profileUrl)
-        if (!res.success) {
-            throw IllegalStateException(res.message)
-        }
+        if (!res.success) throw IllegalStateException(res.message)
         return true
     }
 
@@ -256,17 +245,13 @@ class InstagramApiClient(
         actorId: String? = null
     ): Boolean {
         var finalMediaId = mediaIdOrUrl.trim()
-        val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
+        val proxyStr = proxyConfig?.toProxyString()
         if (!finalMediaId.all { it.isDigit() }) {
             val resolved = resolveMediaId(linkJob.ifBlank { finalMediaId }, proxyStr)
-            if (!resolved.isNullOrBlank()) {
-                finalMediaId = resolved
-            }
+            if (!resolved.isNullOrBlank()) finalMediaId = resolved
         }
         val res = tym(finalMediaId, linkJob.ifBlank { if (mediaIdOrUrl.startsWith("http")) mediaIdOrUrl else "" })
-        if (!res.success) {
-            throw IllegalStateException(res.message)
-        }
+        if (!res.success) throw IllegalStateException(res.message)
         return true
     }
 
@@ -276,221 +261,91 @@ class InstagramApiClient(
         linkJob: String = ""
     ): Boolean {
         var finalMediaId = mediaIdOrUrl.trim()
-        val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
+        val proxyStr = proxyConfig?.toProxyString()
         if (!finalMediaId.all { it.isDigit() }) {
             val resolved = resolveMediaId(linkJob.ifBlank { finalMediaId }, proxyStr)
-            if (!resolved.isNullOrBlank()) {
-                finalMediaId = resolved
-            }
+            if (!resolved.isNullOrBlank()) finalMediaId = resolved
         }
         val res = cmt(finalMediaId, commentText, linkJob)
-        if (!res.success) {
-            throw IllegalStateException(res.message)
-        }
+        if (!res.success) throw IllegalStateException(res.message)
         return true
     }
 
     fun changeProfilePicture(imageBytes: ByteArray): String? {
         val session = ensureSession()
-        val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
-        val newUrl = changeProfilePicture(imageBytes, session.cookie, proxyStr)
+        val newUrl = changeProfilePicture(imageBytes, session.cookie, proxyConfig?.toProxyString())
         if (!newUrl.isNullOrBlank()) {
             session.profilePicUrl = newUrl
         }
         return newUrl
     }
 
-    // ============================================================================
-    // COMPANION OBJECT: TOÀN BỘ LOGIC STATIC, FINGERPRINT VÀ CURL CONSTANTS
-    // ============================================================================
+    private fun ProxyConfig.toProxyString(): String =
+        "$host:$port:${username.orEmpty()}:${password.orEmpty()}"
 
     companion object {
-        const val BASE_URL = "https://i.instagram.com/api/v1"
-        const val IG_APP_ID_PRIVATE = "567067343352427"
-        const val IG_CAPABILITIES = "3brTvw=="
-        const val IG_CONN_TYPE = "WIFI"
-        const val IG_APP_UA = "Instagram 447.0.0.55.81 Android (36/15; 480dpi; 1080x2340; samsung; SM-S928B; e3q; qcom; vi_VN; 385311890)"
+        private const val BASE_URL = "https://i.instagram.com/api/v1"
+        private const val IG_APP_UA = IgTaToolClient.MOBILE_USER_AGENT
+        private const val IG_CONN_TYPE = "WIFI"
+        private const val IG_CAPABILITIES = "3brTv10="
 
-        const val APP_ID = IG_APP_ID_PRIVATE
-        const val CONNECTION_TYPE = IG_CONN_TYPE
-        const val CAPABILITIES = IG_CAPABILITIES
+        private val sessionCache = ConcurrentHashMap<String, InstagramSession>()
 
-        val USER_AGENT_MOBILE: String get() = IG_APP_UA
-        val SEC_CH_UA_MOBILE: String get() = ""
-        val APP_ID_MOBILE: String get() = IG_APP_ID_PRIVATE
-        val ASBD_ID_MOBILE: String get() = ""
-
-        // ========================================================================
-        // DEVICE FINGERPRINT ENGINE: 100% Android App Instagram 447
-        // Chuẩn Instagram App, không dùng iOS Safari hay Web UA
-        // ========================================================================
-        private val ANDROID_APP_DEVICE_PROFILES by lazy {
-            listOf(
-                // Samsung Galaxy S24 Ultra
-                DeviceProfile(
-                    userAgent = "Instagram 447.0.0.55.81 Android (36/15; 480dpi; 1080x2340; samsung; SM-S928B; e3q; qcom; vi_VN; 385311890)",
-                    secChUa = "",
-                    secChUaMobile = "",
-                    secChUaModel = "SM-S928B",
-                    secChUaPlatform = "Android",
-                    secChUaPlatformVersion = "15",
-                    appId = IG_APP_ID_PRIVATE,
-                    asbdId = "",
-                    dpr = "3"
-                ),
-                // Google Pixel 9 Pro
-                DeviceProfile(
-                    userAgent = "Instagram 447.0.0.55.81 Android (35/14; 420dpi; 1080x2400; Google; Pixel 9 Pro; tokay; tensor; vi_VN; 385311890)",
-                    secChUa = "",
-                    secChUaMobile = "",
-                    secChUaModel = "Pixel 9 Pro",
-                    secChUaPlatform = "Android",
-                    secChUaPlatformVersion = "14",
-                    appId = IG_APP_ID_PRIVATE,
-                    asbdId = "",
-                    dpr = "2"
-                ),
-                // Samsung Galaxy A55
-                DeviceProfile(
-                    userAgent = "Instagram 447.0.0.55.81 Android (34/14; 420dpi; 1080x2340; samsung; SM-A556B; a55xq; qcom; vi_VN; 385311890)",
-                    secChUa = "",
-                    secChUaMobile = "",
-                    secChUaModel = "SM-A556B",
-                    secChUaPlatform = "Android",
-                    secChUaPlatformVersion = "14",
-                    appId = IG_APP_ID_PRIVATE,
-                    asbdId = "",
-                    dpr = "2"
-                ),
-                // Xiaomi 14
-                DeviceProfile(
-                    userAgent = "Instagram 447.0.0.55.81 Android (35/14; 440dpi; 1220x2712; Xiaomi; 24116PN5BC; houhou; qcom; vi_VN; 385311890)",
-                    secChUa = "",
-                    secChUaMobile = "",
-                    secChUaModel = "24116PN5BC",
-                    secChUaPlatform = "Android",
-                    secChUaPlatformVersion = "14",
-                    appId = IG_APP_ID_PRIVATE,
-                    asbdId = "",
-                    dpr = "3"
-                ),
-                // OnePlus 12
-                DeviceProfile(
-                    userAgent = "Instagram 447.0.0.55.81 Android (34/14; 450dpi; 1440x3168; OnePlus; CPH2573; OP5929L1; qcom; vi_VN; 385311890)",
-                    secChUa = "",
-                    secChUaMobile = "",
-                    secChUaModel = "CPH2573",
-                    secChUaPlatform = "Android",
-                    secChUaPlatformVersion = "14",
-                    appId = IG_APP_ID_PRIVATE,
-                    asbdId = "",
-                    dpr = "3"
-                ),
-                // OPPO Reno12
-                DeviceProfile(
-                    userAgent = "Instagram 447.0.0.55.81 Android (34/14; 420dpi; 1080x2412; OPPO; CPH2625; OP5665L1; qcom; vi_VN; 385311890)",
-                    secChUa = "",
-                    secChUaMobile = "",
-                    secChUaModel = "CPH2625",
-                    secChUaPlatform = "Android",
-                    secChUaPlatformVersion = "14",
-                    appId = IG_APP_ID_PRIVATE,
-                    asbdId = "",
-                    dpr = "2"
-                )
+        fun getDeviceProfileFor(accountKey: String, userAgentHint: String? = null): DeviceProfile {
+            val effectiveUa = if (!userAgentHint.isNullOrBlank() && userAgentHint.contains("Instagram", ignoreCase = true)) {
+                userAgentHint
+            } else {
+                IG_APP_UA
+            }
+            return DeviceProfile(
+                userAgent = effectiveUa,
+                secChUa = "",
+                secChUaMobile = "?1",
+                secChUaModel = "\"SM-A525F\"",
+                secChUaPlatform = "\"Android\"",
+                secChUaPlatformVersion = "\"11\"",
+                appId = "",
+                asbdId = "",
+                dpr = "3"
             )
         }
 
-        /**
-         * Ánh xạ cấu hình thiết bị Android App theo UID/Key tài khoản.
-         * Mỗi tài khoản sử dụng UA riêng biệt từ bộ Android thực.
-         */
-        fun getDeviceProfileFor(accountKey: String, userAgentHint: String? = null): DeviceProfile {
-            val key = accountKey.ifBlank { "default_acc" }
-            val idx = Math.abs(key.hashCode()) % ANDROID_APP_DEVICE_PROFILES.size
-            return ANDROID_APP_DEVICE_PROFILES[idx]
-        }
-
-        // Cache session theo từng tài khoản
-        private val sessionCache = ConcurrentHashMap<String, InstagramSession>()
-
-        /**
-         * Lấy hoặc khởi tạo InstagramSession cho một tài khoản.
-         * Nạp sẵn toàn bộ Token và Headers chuẩn Instagram App REST API một lần duy nhất.
-         */
         fun getOrCreateSession(
             cookie: String,
-            userAgentHint: String? = null,
+            userAgent: String = "",
             proxyConfig: ProxyConfig? = null,
             initialFbDtsg: String? = null,
             initialLsd: String? = null
         ): InstagramSession {
-            val normalized = normalizeToIosCookie(cookie)
-            val actorId = extractActorId(normalized)
-            val sessionKey = if (actorId.isNotBlank() && actorId != "0") actorId else normalized.hashCode().toString()
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(cookie)
+            val normalizedToken = auth.token.ifBlank { normalizeToIosCookie(cookie) }
+            val uid = auth.userId.ifBlank { extractActorId(cookie) }
+            val accountKey = uid.ifBlank { normalizedToken.hashCode().toString() }
 
-            sessionCache[sessionKey]?.let { return it }
-
-            val csrf = extractCsrfToken(normalized)
-            val profile = getDeviceProfileFor(sessionKey, userAgentHint)
-
-            val fbDtsg = initialFbDtsg?.takeIf { it.isNotBlank() } ?: ""
-            val lsd = initialLsd?.takeIf { it.isNotBlank() } ?: ""
-            val jazoest = ""
-
-            // Xây dựng bộ baseHeaders chuẩn 100% Instagram App REST API
-            val headers = mutableMapOf(
-                "User-Agent" to profile.userAgent,
-                "X-IG-App-ID" to IG_APP_ID_PRIVATE,
-                "X-IG-Connection-Type" to IG_CONN_TYPE,
-                "X-IG-Capabilities" to IG_CAPABILITIES,
-                "Accept-Language" to "vi-VN, en-US",
-                "Cookie" to normalized,
-                "Accept-Encoding" to "gzip, deflate"
-            )
-            if (csrf.isNotBlank()) {
-                headers["X-CSRFToken"] = csrf
+            sessionCache[accountKey]?.let { cached ->
+                if (cached.cookie == normalizedToken) return cached
             }
 
+            val profile = getDeviceProfileFor(accountKey, userAgent)
             val session = InstagramSession(
-                accountKey = sessionKey,
-                cookie = normalized,
-                csrfToken = csrf,
-                actorId = actorId,
-                fbDtsg = fbDtsg,
-                lsd = lsd,
-                jazoest = jazoest,
+                accountKey = accountKey,
+                cookie = normalizedToken,
+                csrfToken = auth.csrfToken,
+                actorId = uid,
+                fbDtsg = initialFbDtsg.orEmpty(),
+                lsd = initialLsd.orEmpty(),
+                jazoest = "",
                 profilePicUrl = "",
                 deviceProfile = profile,
-                baseHeaders = headers
+                baseHeaders = mutableMapOf("Authorization" to normalizedToken, "User-Agent" to profile.userAgent)
             )
-            sessionCache[sessionKey] = session
+            sessionCache[accountKey] = session
             return session
         }
 
-        // ========================================================================
-        // 100% INSTAGRAM APP REST API (KHÔNG LAI TẠP GRAPHQL / WEB)
-        // Lấy nguyên bản từ Instagram Engine (App Instagram 447 Android APK)
-        // ========================================================================
+        fun shortcodeToMediaId(shortcode: String): String? = IgTaToolClient.shortcodeToMediaId(shortcode)
 
-        private const val SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-
-        fun shortcodeToMediaId(shortcode: String): String? {
-            if (shortcode.isBlank()) return null
-            var id = java.math.BigInteger.ZERO
-            val base = java.math.BigInteger.valueOf(64)
-            for (c in shortcode) {
-                val idx = SHORTCODE_ALPHABET.indexOf(c)
-                if (idx == -1) return null
-                id = id.multiply(base).add(java.math.BigInteger.valueOf(idx.toLong()))
-            }
-            return id.toString()
-        }
-
-        fun extractShortcode(url: String): String? {
-            val m = Pattern.compile("/(?:p|reel|tv)/([A-Za-z0-9_-]+)").matcher(url)
-            return if (m.find()) m.group(1) else null
-        }
+        fun extractShortcode(url: String): String? = IgTaToolClient.extractShortcode(url)
 
         private fun executeFollow(
             session: InstagramSession,
@@ -498,20 +353,20 @@ class InstagramApiClient(
             profileUrl: String,
             proxyConfig: ProxyConfig?
         ): IgActionResult {
-            if (targetId.isBlank()) return IgActionResult(false, "Lỗi Target ID")
-            val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
-            val client = com.cayxu.app.automation.instagram.IgTaToolClient.buildClient(proxyStr)
-            val resBody = com.cayxu.app.automation.instagram.IgTaToolClient.follow(
+            val client = buildOkHttpClient(proxyConfig)
+            val resBody = IgTaToolClient.follow(
                 client = client,
                 rawCookie = session.cookie,
                 targetId = targetId,
                 profileUrl = profileUrl,
-                cachedDtsg = session.fbDtsg,
-                cachedLsd = session.lsd,
                 userId = session.actorId
             )
-            val isSuccess = resBody.contains("\"following\":true") || resBody.contains("xdt_create_friendship") || resBody.contains("\"status\":\"ok\"")
-            return if (isSuccess) IgActionResult(true, "Theo dõi thành công", resBody) else IgActionResult(false, "Lỗi gửi Follow", resBody)
+            val parsed = IgTaToolClient.parseFollowResponseV2(resBody)
+            return IgActionResult(
+                success = parsed.isSuccess,
+                message = parsed.message ?: if (parsed.isSuccess) "Follow thành công" else "Follow thất bại",
+                rawResponse = resBody
+            )
         }
 
         private fun executeTym(
@@ -520,28 +375,20 @@ class InstagramApiClient(
             linkJob: String,
             proxyConfig: ProxyConfig?
         ): IgActionResult {
-            var finalId = mediaId.trim()
-            if (!finalId.all { it.isDigit() }) {
-                val shortcode = extractShortcode(linkJob.ifBlank { finalId })
-                val decoded = shortcode?.let { shortcodeToMediaId(it) }
-                if (!decoded.isNullOrBlank()) {
-                    finalId = decoded
-                }
-            }
-            if (finalId.isBlank()) return IgActionResult(false, "Lỗi Media ID")
-            val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
-            val client = com.cayxu.app.automation.instagram.IgTaToolClient.buildClient(proxyStr)
-            val resBody = com.cayxu.app.automation.instagram.IgTaToolClient.tym(
+            val client = buildOkHttpClient(proxyConfig)
+            val resBody = IgTaToolClient.tym(
                 client = client,
                 rawCookie = session.cookie,
-                mediaId = finalId,
+                mediaId = mediaId,
                 linkJob = linkJob,
-                cachedDtsg = session.fbDtsg,
-                cachedLsd = session.lsd,
                 userId = session.actorId
             )
-            val isSuccess = resBody.contains("\"status\":\"ok\"") || resBody.contains("xdt_like_media") || resBody.contains("\"viewer_has_liked\":true")
-            return if (isSuccess) IgActionResult(true, "Thả tim thành công", resBody) else IgActionResult(false, "Lỗi gửi Tym", resBody)
+            val parsed = IgTaToolClient.parseTymResponseV2(resBody)
+            return IgActionResult(
+                success = parsed.isSuccess,
+                message = parsed.message ?: if (parsed.isSuccess) "Like thành công" else "Like thất bại",
+                rawResponse = resBody
+            )
         }
 
         private fun executeCmt(
@@ -551,34 +398,22 @@ class InstagramApiClient(
             linkJob: String,
             proxyConfig: ProxyConfig?
         ): IgActionResult {
-            var finalId = mediaId.trim()
-            if (!finalId.all { it.isDigit() }) {
-                val shortcode = extractShortcode(linkJob.ifBlank { finalId })
-                val decoded = shortcode?.let { shortcodeToMediaId(it) }
-                if (!decoded.isNullOrBlank()) {
-                    finalId = decoded
-                }
-            }
-            if (finalId.isBlank()) return IgActionResult(false, "Lỗi Media ID")
-            val proxyStr = proxyConfig?.let { "${it.host}:${it.port}:${it.username.orEmpty()}:${it.password.orEmpty()}" }
-            val client = com.cayxu.app.automation.instagram.IgTaToolClient.buildClient(proxyStr)
-            val resBody = com.cayxu.app.automation.instagram.IgTaToolClient.cmt(
+            val client = buildOkHttpClient(proxyConfig)
+            val resBody = IgTaToolClient.cmt(
                 client = client,
                 rawCookie = session.cookie,
-                mediaId = finalId,
+                mediaId = mediaId,
                 text = text,
                 linkJob = linkJob,
-                cachedDtsg = session.fbDtsg,
-                cachedLsd = session.lsd,
                 userId = session.actorId
             )
-            val isSuccess = resBody.contains("\"status\":\"ok\"") || resBody.contains("PolarisPostComment") || resBody.contains("comment")
-            return if (isSuccess) IgActionResult(true, "Bình luận thành công", resBody) else IgActionResult(false, "Lỗi gửi CMT", resBody)
+            val parsed = IgTaToolClient.parseCmtResponseV2(resBody)
+            return IgActionResult(
+                success = parsed.isSuccess,
+                message = parsed.message ?: if (parsed.isSuccess) "Comment thành công" else "Comment thất bại",
+                rawResponse = resBody
+            )
         }
-
-        // ========================================================================
-        // CÁC HÀM STATIC PHỤC VỤ TƯƠNG THÍCH CODE GỐC (KHÔNG LÀM HỎNG GIAO DIỆN)
-        // ========================================================================
 
         fun follow(
             targetId: String,
@@ -587,8 +422,9 @@ class InstagramApiClient(
             profileUrl: String = "",
             proxy: String? = null
         ): IgActionResult {
-            val session = getOrCreateSession(cookie, proxyConfig = parseProxy(proxy))
-            return executeFollow(session, targetId, profileUrl, parseProxy(proxy))
+            val proxyCfg = parseProxy(proxy)
+            val session = getOrCreateSession(cookie, proxyConfig = proxyCfg)
+            return executeFollow(session, targetId, profileUrl, proxyCfg)
         }
 
         fun tym(
@@ -598,8 +434,9 @@ class InstagramApiClient(
             linkJob: String = "",
             proxy: String? = null
         ): IgActionResult {
-            val session = getOrCreateSession(cookie, proxyConfig = parseProxy(proxy))
-            return executeTym(session, mediaId, linkJob, parseProxy(proxy))
+            val proxyCfg = parseProxy(proxy)
+            val session = getOrCreateSession(cookie, proxyConfig = proxyCfg)
+            return executeTym(session, mediaId, linkJob, proxyCfg)
         }
 
         fun cmt(
@@ -610,13 +447,13 @@ class InstagramApiClient(
             linkJob: String = "",
             proxy: String? = null
         ): IgActionResult {
-            val session = getOrCreateSession(cookie, proxyConfig = parseProxy(proxy))
-            return executeCmt(session, mediaId, text, linkJob, parseProxy(proxy))
+            val proxyCfg = parseProxy(proxy)
+            val session = getOrCreateSession(cookie, proxyConfig = proxyCfg)
+            return executeCmt(session, mediaId, text, linkJob, proxyCfg)
         }
 
         /**
-         * ĐỔI ẢNH ĐẠI DIỆN CHUẨN 100% THEO INSTAGRAM ENGINE (APP REST API):
-         * Endpoint: POST https://i.instagram.com/api/v1/accounts/change_profile_picture/
+         * ĐỔI ẢNH ĐẠI DIỆN BẰNG MOBILE APP TOKEN (2 BƯỚC: rupload_igphoto -> change_profile_picture).
          */
         fun changeProfilePicture(
             imageBytes: ByteArray,
@@ -624,73 +461,71 @@ class InstagramApiClient(
             proxy: String? = null
         ): String? {
             if (imageBytes.isEmpty()) return null
-            val unquoted = unquoteCookie(cookie)
-            val session = getOrCreateSession(unquoted, proxyConfig = parseProxy(proxy))
-            val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 35L)
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(cookie)
+            if (!auth.isValid) return null
 
-            val mediaType = "image/jpeg".toMediaType()
-            val requestBody = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart(
-                    "profile_pic",
-                    "profilepic.jpg",
-                    imageBytes.toRequestBody(mediaType)
-                )
+            val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 35L)
+            val uploadId = System.currentTimeMillis().toString()
+            val ruploadParams = JSONObject().apply {
+                put("upload_id", uploadId)
+                put("media_type", "1")
+                put("retry_context", "{\"num_step_auto_retry\":0,\"num_reupload\":0,\"num_step_manual_retry\":0}")
+            }.toString()
+
+            val headers = IgTaToolClient.getMobileHeaders(auth)
+
+            // Bước 1: Upload raw JPEG lên rupload_igphoto
+            val uploadReq = Request.Builder()
+                .url("https://i.instagram.com/rupload_igphoto/fb_uploader_$uploadId")
+                .headers(headers)
+                .header("X-Instagram-Rupload-Params", ruploadParams)
+                .header("X-Entity-Type", "image/jpeg")
+                .header("X-Entity-Name", "fb_uploader_$uploadId")
+                .header("X-Entity-Length", imageBytes.size.toString())
+                .header("Offset", "0")
+                .post(imageBytes.toRequestBody("application/octet-stream".toMediaType()))
                 .build()
 
-            val reqBuilder = Request.Builder()
-                .url("https://i.instagram.com/api/v1/accounts/change_profile_picture/")
-                .post(requestBody)
-                .header("User-Agent", IG_APP_UA)
-                .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                .header("X-IG-Capabilities", IG_CAPABILITIES)
-                .header("Cookie", unquoted)
-
-            val csrf = Regex("csrftoken=([^;]+)").find(unquoted)?.groupValues?.get(1).orEmpty()
-            if (csrf.isNotBlank()) reqBuilder.header("X-CSRFToken", csrf)
-
-            return try {
-                val res = client.newCall(reqBuilder.build()).execute()
-                val rawBody = res.body?.string().orEmpty()
-                val body = cleanJsonResponse(rawBody)
-                val json = try { JSONObject(body) } catch (_: Exception) { null }
-                val directUrl = json?.optJSONObject("user")?.optString("profile_pic_url", "").orEmpty().ifBlank {
-                    json?.optString("profile_pic_url", "").orEmpty().ifBlank {
-                        json?.optString("profile_pic_url_hd", "").orEmpty()
-                    }
+            val uploadOk = try {
+                client.newCall(uploadReq).execute().use { res ->
+                    val b = res.body?.string().orEmpty()
+                    res.isSuccessful || b.contains("\"status\":\"ok\"")
                 }
-                if (directUrl.isNotBlank() && directUrl.startsWith("http")) {
-                    session.profilePicUrl = directUrl
-                    directUrl
-                } else if (res.isSuccessful || rawBody.contains("\"status\":\"ok\"")) {
-                    val actorId = session.actorId.ifBlank { extractActorId(unquoted) }
-                    var freshPic: String? = null
-                    if (actorId.isNotBlank() && actorId != "0") {
-                        freshPic = fetchProfilePic(actorId, unquoted, proxy)
-                    }
-                    if (freshPic.isNullOrBlank() || !freshPic.startsWith("http")) {
-                        val check = checkCookieIg(unquoted, proxy)
-                        if (check.username.isNotBlank()) {
-                            freshPic = fetchProfilePic(check.username, unquoted, proxy)
-                        }
-                    }
-                    if (freshPic?.startsWith("http") == true) {
-                        session.profilePicUrl = freshPic
-                        freshPic
-                    } else {
-                        session.profilePicUrl.takeIf { it.startsWith("http") }
-                    }
-                } else null
-            } catch (e: Exception) {
-                null
+            } catch (_: Exception) {
+                false
             }
+            if (!uploadOk) return null
+
+            // Bước 2: Gọi change_profile_picture với upload_id vừa up
+            val dev = IgTaToolClient.getDeviceIdsForUid(auth.userId)
+            val (code, body) = IgTaToolClient.executeMobilePost(
+                client = client,
+                auth = auth,
+                url = "$BASE_URL/accounts/change_profile_picture/",
+                params = mapOf(
+                    "use_fbuploader" to "true",
+                    "_uid" to auth.userId,
+                    "_uuid" to dev.deviceId,
+                    "upload_id" to uploadId
+                )
+            )
+            val json = try { JSONObject(cleanJsonResponse(body)) } catch (_: Exception) { null }
+            val directUrl = json?.optJSONObject("user")?.optString("profile_pic_url", "").orEmpty().ifBlank {
+                json?.optString("profile_pic_url", "").orEmpty().ifBlank {
+                    json?.optString("profile_pic_url_hd", "").orEmpty()
+                }
+            }
+            if (directUrl.isNotBlank() && directUrl.startsWith("http")) {
+                return directUrl
+            }
+            if (code == 200 || body.contains("\"status\":\"ok\"")) {
+                return fetchProfilePic(auth.userId, cookie, proxy)
+            }
+            return null
         }
 
         /**
-         * LẤY ẢNH ĐẠI DIỆN CHUẨN 100% THEO INSTAGRAM APP REST API:
-         * 1. GET https://i.instagram.com/api/v1/users/{userId|username}/info/ (App API lấy HD Avatar)
-         * 2. GET https://i.instagram.com/api/v1/users/web_profile_info/?username={username} (App REST Fallback)
+         * LẤY ẢNH ĐẠI DIỆN HD BẰNG MOBILE APP TOKEN.
          */
         fun fetchProfilePic(
             username: String,
@@ -699,576 +534,190 @@ class InstagramApiClient(
         ): String? {
             val cleanUser = username.trim().removePrefix("@")
             if (cleanUser.isBlank()) return null
-            val unquoted = normalizeToIosCookie(unquoteCookie(cookie))
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(cookie)
+            if (!auth.isValid) return null
             val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 15L)
 
-            // 1. App REST API chuẩn lấy User Info & HD Avatar
-            try {
-                val req = Request.Builder()
-                    .url("https://i.instagram.com/api/v1/users/$cleanUser/info/")
-                    .get()
-                    .header("User-Agent", IG_APP_UA)
-                    .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                    .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                    .header("X-IG-Capabilities", IG_CAPABILITIES)
-                    .header("Cookie", unquoted)
-                    .build()
-                val res = client.newCall(req).execute()
-                if (res.isSuccessful) {
-                    val body = res.body?.string().orEmpty()
-                    val json = try { JSONObject(body) } catch (_: Exception) { null }
-                    val user = json?.optJSONObject("user")
-                    val hdPic = user?.optJSONObject("hd_profile_pic_url_info")?.optString("url")
-                    val regPic = user?.optString("profile_pic_url")
-                    val pic = hdPic?.takeIf { it.isNotBlank() && it.startsWith("http") }
-                        ?: regPic?.takeIf { it.isNotBlank() && it.startsWith("http") }
-                    if (pic != null) return pic
-                }
-            } catch (_: Exception) {}
-
-            // 2. App API Fallback: web_profile_info qua REST App Headers
-            try {
-                val req = Request.Builder()
-                    .url("https://i.instagram.com/api/v1/users/web_profile_info/?username=$cleanUser")
-                    .get()
-                    .header("User-Agent", IG_APP_UA)
-                    .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                    .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                    .header("X-IG-Capabilities", IG_CAPABILITIES)
-                    .header("Cookie", unquoted)
-                    .build()
-                val res = client.newCall(req).execute()
-                if (res.isSuccessful) {
-                    val body = cleanJsonResponse(res.body?.string().orEmpty())
-                    val json = try { JSONObject(body) } catch (_: Exception) { null }
-                    val userObj = json?.optJSONObject("data")?.optJSONObject("user")
-                    val pic = userObj?.optString("profile_pic_url_hd").orEmpty().ifBlank {
-                        userObj?.optString("profile_pic_url").orEmpty()
-                    }
-                    if (pic.isNotBlank() && pic.startsWith("http")) {
-                        return pic
-                    }
-                }
-            } catch (_: Exception) {}
-
-            return null
+            val endpoint = if (cleanUser.all { it.isDigit() }) {
+                "$BASE_URL/users/$cleanUser/info/"
+            } else {
+                "$BASE_URL/users/$cleanUser/usernameinfo/"
+            }
+            val (code, body) = IgTaToolClient.executeMobileGet(client, auth, endpoint)
+            if (code != 200 || body.isBlank()) return null
+            return try {
+                val user = JSONObject(body).optJSONObject("user") ?: return null
+                val hd = user.optJSONObject("hd_profile_pic_url_info")?.optString("url")
+                val reg = user.optString("profile_pic_url")
+                hd?.takeIf { it.startsWith("http") } ?: reg.takeIf { it.startsWith("http") }
+            } catch (_: Exception) {
+                null
+            }
         }
 
-        /**
-         * LẤY AVATAR HD VÀ THÔNG TIN PROFILE (100% INSTAGRAM APP REST API):
-         * Endpoint: GET https://i.instagram.com/api/v1/users/{userId}/info/
-         */
         fun getAvatar(
             targetUserId: String,
             cookie: String,
             proxy: String? = null
         ): InstagramUserInfo? {
-            val unquoted = normalizeToIosCookie(unquoteCookie(cookie))
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(cookie)
+            if (!auth.isValid) return null
             val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 15L)
-
-            val req = Request.Builder()
-                .url("https://i.instagram.com/api/v1/users/$targetUserId/info/")
-                .get()
-                .header("User-Agent", IG_APP_UA)
-                .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                .header("X-IG-Capabilities", IG_CAPABILITIES)
-                .header("Cookie", unquoted)
-                .build()
-
+            val endpoint = if (targetUserId.all { it.isDigit() }) {
+                "$BASE_URL/users/$targetUserId/info/"
+            } else {
+                "$BASE_URL/users/${targetUserId.removePrefix("@")}/usernameinfo/"
+            }
+            val (code, body) = IgTaToolClient.executeMobileGet(client, auth, endpoint)
+            if (code != 200 || body.isBlank()) return null
             return try {
-                client.newCall(req).execute().use { res ->
-                    val body = res.body?.string().orEmpty()
-                    val json = try { JSONObject(body) } catch (_: Exception) { null }
-                    val user = json?.optJSONObject("user") ?: return null
-                    val uname = user.optString("username", "")
-                    val fName = user.optString("full_name", "")
-                    val bio = user.optString("biography", "")
-                    val hdPic = user.optJSONObject("hd_profile_pic_url_info")?.optString("url")
-                    val regPic = user.optString("profile_pic_url")
-                    val pic = hdPic?.takeIf { it.isNotBlank() && it.startsWith("http") } ?: regPic
-                    val followers = user.optInt("follower_count", 0)
-                    val following = user.optInt("following_count", 0)
-                    val posts = user.optInt("media_count", 0)
-
-                    InstagramUserInfo(
-                        username = uname,
-                        userId = targetUserId,
-                        fullName = fName,
-                        profilePicUrl = pic,
-                        biography = bio,
-                        followersCount = followers,
-                        followingCount = following,
-                        postsCount = posts,
-                        isLive = true
-                    )
-                }
+                val user = JSONObject(body).optJSONObject("user") ?: return null
+                val hdPic = user.optJSONObject("hd_profile_pic_url_info")?.optString("url")
+                val regPic = user.optString("profile_pic_url")
+                val pic = hdPic?.takeIf { it.startsWith("http") } ?: regPic
+                InstagramUserInfo(
+                    username = user.optString("username", ""),
+                    userId = user.optString("pk", targetUserId).ifBlank { targetUserId },
+                    fullName = user.optString("full_name", ""),
+                    profilePicUrl = pic,
+                    biography = user.optString("biography", ""),
+                    followersCount = user.optInt("follower_count", 0),
+                    followingCount = user.optInt("following_count", 0),
+                    postsCount = user.optInt("media_count", 0),
+                    isLive = true
+                )
             } catch (_: Exception) {
                 null
             }
         }
 
-        /**
-         * XÓA ẢNH ĐẠI DIỆN CHUẨN 100% THEO INSTAGRAM APP REST API:
-         * Endpoint: POST https://i.instagram.com/api/v1/accounts/remove_profile_picture/
-         */
         fun removeAvatar(cookie: String, proxy: String? = null): Boolean {
-            val unquoted = normalizeToIosCookie(unquoteCookie(cookie))
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(cookie)
+            if (!auth.isValid) return false
             val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 15L)
-            val formBody = FormBody.Builder().build()
-            val reqBuilder = Request.Builder()
-                .url("https://i.instagram.com/api/v1/accounts/remove_profile_picture/")
-                .post(formBody)
-                .header("User-Agent", IG_APP_UA)
-                .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                .header("X-IG-Capabilities", IG_CAPABILITIES)
-                .header("Cookie", unquoted)
-
-            val csrf = Regex("csrftoken=([^;]+)").find(unquoted)?.groupValues?.get(1).orEmpty()
-            if (csrf.isNotBlank()) reqBuilder.header("X-CSRFToken", csrf)
-
-            return try {
-                client.newCall(reqBuilder.build()).execute().use { res ->
-                    val body = res.body?.string().orEmpty()
-                    res.isSuccessful || body.contains("\"status\":\"ok\"")
-                }
-            } catch (_: Exception) {
-                false
-            }
+            val dev = IgTaToolClient.getDeviceIdsForUid(auth.userId)
+            val (code, body) = IgTaToolClient.executeMobilePost(
+                client = client,
+                auth = auth,
+                url = "$BASE_URL/accounts/remove_profile_picture/",
+                params = mapOf("_uid" to auth.userId, "_uuid" to dev.deviceId)
+            )
+            return code == 200 || body.contains("\"status\":\"ok\"")
         }
 
         /**
-         * KIỂM TRA ĐỘ SỐNG CỦA COOKIE THEO IgTaToolClient (WEB API /web_form_data/):
-         * 1. Kiểm tra cookie qua endpoint Web API chính thức
-         * 2. Bóc tách username, userId, fb_dtsg, lsd chuẩn xác 100%
+         * KIỂM TRA ĐỘ SỐNG BẰNG MOBILE APP TOKEN (`Bearer IGT:2:...`).
          */
         fun checkCookieIg(cookie: String, proxy: String? = null): CookieCheckResult {
-            val unquoted = normalizeToIosCookie(unquoteCookie(cookie))
-            val proxyCfg = parseProxy(proxy)
-            val client = buildOkHttpClient(proxyCfg, timeoutSec = 20L)
-            val info = com.cayxu.app.automation.instagram.IgTaToolClient.checkCookieIg(client, unquoted)
-            if (!info.isLive || info.username.isBlank()) {
-                val actorId = extractActorId(unquoted)
-                return CookieCheckResult(isLive = false, userId = actorId, rawJson = "Cookie không hợp lệ hoặc tài khoản bị Checkpoint")
+            val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 15L)
+            val info = IgTaToolClient.checkCookieIg(client, cookie)
+            if (!info.isLive) {
+                return CookieCheckResult(
+                    isLive = false,
+                    userId = info.userId,
+                    rawJson = info.rawJson.ifBlank { info.errorMessage.orEmpty() }
+                )
             }
 
-            val pageTokens = com.cayxu.app.automation.instagram.IgTaToolClient.extractPageTokens(
-                client = client,
-                cookie = unquoted,
-                targetUrl = "https://www.instagram.com/"
-            )
-            val session = getOrCreateSession(unquoted, proxyConfig = proxyCfg, initialFbDtsg = pageTokens.dtsg, initialLsd = pageTokens.lsd)
-            if (pageTokens.dtsg.isNotBlank()) session.fbDtsg = pageTokens.dtsg
-            if (pageTokens.lsd.isNotBlank()) session.lsd = pageTokens.lsd
-
-            // Fetch extra user details (fullName, avatar, counts) for UI display
-            val actorId = info.userId
-            var username = info.username
-            var fullName = ""
-            var bio = ""
-            var pic = ""
-            var followers = 0
-            var following = 0
-            var posts = 0
-
-            if (actorId.isNotBlank() && actorId != "0") {
-                try {
-                    val req = Request.Builder()
-                        .url("https://i.instagram.com/api/v1/users/$actorId/info/")
-                        .get()
-                        .header("User-Agent", session.deviceProfile.userAgent)
-                        .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                        .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                        .header("X-IG-Capabilities", IG_CAPABILITIES)
-                        .header("Cookie", unquoted)
-                        .build()
-
-                    val res = client.newCall(req).execute()
-                    val rawBody = res.body?.string().orEmpty()
-                    val body = cleanJsonResponse(rawBody)
-                    val json = try { JSONObject(body) } catch (_: Exception) { null }
-                    val user = json?.optJSONObject("user")
-                    if (user != null) {
-                        if (username.isBlank()) username = user.optString("username").orEmpty()
-                        fullName = user.optString("full_name").orEmpty()
-                        bio = user.optString("biography").orEmpty()
-                        val hdPic = user.optJSONObject("hd_profile_pic_url_info")?.optString("url")
-                        val regPic = user.optString("profile_pic_url").orEmpty()
-                        pic = hdPic?.takeIf { it.isNotBlank() && it.startsWith("http") } ?: regPic
-                        followers = user.optInt("follower_count")
-                        following = user.optInt("following_count")
-                        posts = user.optInt("media_count")
-                    }
-                } catch (_: Exception) {}
-            }
-
-            if (pic.isNotBlank() && pic.startsWith("http")) {
-                session.profilePicUrl = pic
-            }
-
+            // Bổ sung follower/following/posts từ /users/{uid}/info/
+            val detail = if (info.userId.isNotBlank()) getAvatar(info.userId, cookie, proxy) else null
             return CookieCheckResult(
                 isLive = true,
-                username = username,
-                userId = actorId,
-                fullName = fullName,
-                biography = bio,
-                profilePicUrl = pic,
-                rawJson = "LIVE",
-                fbDtsg = session.fbDtsg,
-                lsd = session.lsd,
-                followersCount = followers,
-                followingCount = following,
-                postsCount = posts
+                username = info.username,
+                userId = info.userId,
+                fullName = info.fullName.ifBlank { detail?.fullName.orEmpty() },
+                biography = info.biography.ifBlank { detail?.biography.orEmpty() },
+                email = info.email,
+                phoneNumber = info.phoneNumber,
+                profilePicUrl = detail?.profilePicUrl?.takeIf { it.startsWith("http") } ?: info.profilePicUrl,
+                rawJson = info.rawJson,
+                followersCount = detail?.followersCount ?: 0,
+                followingCount = detail?.followingCount ?: 0,
+                postsCount = detail?.postsCount ?: 0
             )
         }
 
-
         fun resolveTargetUserId(linkJob: String, proxy: String? = null): String? {
-            if (linkJob.isBlank()) return null
-            val clean = linkJob.trim()
-            val usernameCandidate = if (!clean.startsWith("http")) {
-                clean.removePrefix("@").trim()
-            } else {
-                val m = Pattern.compile("instagram\\.com/([a-zA-Z0-9._]+)").matcher(clean)
-                if (m.find()) m.group(1) else null
-            }
-
-            val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 10L)
-
-            // 1. Ưu tiên tra cứu UID bằng App REST API
-            if (!usernameCandidate.isNullOrBlank() && !usernameCandidate.equals("p", true) && !usernameCandidate.equals("reel", true)) {
-                try {
-                    val req = Request.Builder()
-                        .url("https://i.instagram.com/api/v1/users/web_profile_info/?username=$usernameCandidate")
-                        .get()
-                        .header("User-Agent", IG_APP_UA)
-                        .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                        .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                        .header("X-IG-Capabilities", IG_CAPABILITIES)
-                        .build()
-                    val res = client.newCall(req).execute()
-                    if (res.isSuccessful) {
-                        val body = cleanJsonResponse(res.body?.string().orEmpty())
-                        val json = try { JSONObject(body) } catch (_: Exception) { null }
-                        val uid = json?.optJSONObject("data")?.optJSONObject("user")?.optString("id")
-                        if (!uid.isNullOrBlank()) return uid
-                    }
-                } catch (_: Exception) {}
-            }
-
-            // 2. Fallback tra cứu bằng App REST API /api/v1/users/{clean}/info/
-            if (!clean.startsWith("http")) {
-                try {
-                    val req = Request.Builder()
-                        .url("https://i.instagram.com/api/v1/users/$clean/info/")
-                        .get()
-                        .header("User-Agent", IG_APP_UA)
-                        .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                        .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                        .header("X-IG-Capabilities", IG_CAPABILITIES)
-                        .build()
-                    val res = client.newCall(req).execute()
-                    if (res.isSuccessful) {
-                        val body = cleanJsonResponse(res.body?.string().orEmpty())
-                        val json = try { JSONObject(body) } catch (_: Exception) { null }
-                        val uid = json?.optJSONObject("user")?.optString("pk")
-                        if (!uid.isNullOrBlank()) return uid
-                    }
-                } catch (_: Exception) {}
-            }
-
-            // 3. Fallback trích xuất UID từ link nếu truyền vào dạng URL
-            if (clean.startsWith("http")) {
-                return try {
-                    val req = Request.Builder()
-                        .url(clean)
-                        .addHeader("User-Agent", IG_APP_UA)
-                        .get()
-                        .build()
-                    val html = client.newCall(req).execute().body?.string().orEmpty()
-
-                    var m = Pattern.compile("\"profile_id\":\"(\\d+)\"").matcher(html)
-                    if (m.find()) return m.group(1)
-
-                    m = Pattern.compile("\"user_id\":\"(\\d+)\"").matcher(html)
-                    if (m.find()) return m.group(1)
-
-                    m = Pattern.compile("profilePage_(\\d+)").matcher(html)
-                    if (m.find()) return m.group(1)
-
-                    m = Pattern.compile("\"id\":\"(\\d{5,})\"").matcher(html)
-                    if (m.find()) return m.group(1)
-
-                    null
-                } catch (_: Exception) {
-                    null
-                }
-            }
-
-            return null
+            val clean = linkJob.trim().trim('/')
+            if (clean.isBlank()) return null
+            if (clean.all { it.isDigit() }) return clean
+            val anySession = sessionCache.values.firstOrNull() ?: return null
+            val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 15L)
+            return IgTaToolClient.extractTargetIdFromUrl(client, anySession.cookie, clean)
         }
 
         fun resolveMediaId(linkJob: String, proxy: String? = null): String? {
-            if (linkJob.isBlank()) return null
-
-            // 1. Trích xuất shortcode và giải mã trực tiếp bằng BigInteger
-            val shortcode = extractShortcode(linkJob)
-            val decodedId = shortcode?.let { shortcodeToMediaId(it) }
-            if (!decodedId.isNullOrBlank()) return decodedId
-
-            // 2. Tra cứu qua HTML nếu link dạng khác
-            val client = buildOkHttpClient(parseProxy(proxy), timeoutSec = 10L)
-            return try {
-                val req = Request.Builder()
-                    .url(linkJob)
-                    .addHeader("User-Agent", IG_APP_UA)
-                    .get()
-                    .build()
-                val html = client.newCall(req).execute().body?.string().orEmpty()
-
-                var m = Pattern.compile("instagram://media\\?id=(\\d+)").matcher(html)
-                if (m.find()) return m.group(1)
-
-                m = Pattern.compile("\"media_id\":\"(\\d+)\"").matcher(html)
-                if (m.find()) return m.group(1)
-
-                m = Pattern.compile("media\\?id=(\\d+)").matcher(html)
-                if (m.find()) return m.group(1)
-
-                null
-            } catch (_: Exception) {
-                null
-            }
+            val clean = linkJob.trim()
+            if (clean.isBlank()) return null
+            if (clean.all { it.isDigit() }) return clean
+            val sc = extractShortcode(clean)
+            if (!sc.isNullOrBlank()) return shortcodeToMediaId(sc)
+            return null
         }
 
         fun cleanJsonResponse(raw: String): String {
-            val s = raw.trim()
-            val firstBrace = s.indexOf('{')
-            val lastBrace = s.lastIndexOf('}')
-            if (firstBrace in 0..lastBrace) {
-                return s.substring(firstBrace, lastBrace + 1)
-            }
+            var s = raw.trim()
+            if (s.startsWith("for (;;);")) s = s.removePrefix("for (;;);").trim()
             return s
         }
 
         fun extractTokensFromHtml(html: String, fallbackLsd: String = "", fallbackJazoest: String = ""): Triple<String, String, String> {
-            var lsd = fallbackLsd
-            var m = Pattern.compile("\"LSD\",\\[],\\{\"token\":\"([^\"]+)\"}").matcher(html)
-            if (m.find()) {
-                lsd = m.group(1)
-            } else {
-                m = Pattern.compile("\"lsd\":\\{\"token\":\"([^\"]+)\"").matcher(html)
-                if (m.find()) {
-                    lsd = m.group(1)
-                } else {
-                    m = Pattern.compile("name=\"lsd\" value=\"([^\"]+)\"").matcher(html)
-                    if (m.find()) lsd = m.group(1)
-                }
-            }
-
-            var fbDtsg = ""
-            m = Pattern.compile("\"DTSGInitialData\",\\[],\\{\"token\":\"([^\"]+)\"}").matcher(html)
-            if (m.find()) {
-                fbDtsg = m.group(1)
-            } else {
-                m = Pattern.compile("\"DTSGInitData\",\\[],\\{\"token\":\"([^\"]+)\"}").matcher(html)
-                if (m.find()) {
-                    fbDtsg = m.group(1)
-                } else {
-                    m = Pattern.compile("\"dtsg\":\\{\"token\":\"([^\"]+)\"").matcher(html)
-                    if (m.find()) {
-                        fbDtsg = m.group(1)
-                    } else {
-                        m = Pattern.compile("name=\"fb_dtsg\" value=\"([^\"]+)\"").matcher(html)
-                        if (m.find()) {
-                            fbDtsg = m.group(1)
-                        } else {
-                            m = Pattern.compile("(NA[a-zA-Z0-9_-]+:[0-9]+:[0-9]+)").matcher(html)
-                            if (m.find()) {
-                                fbDtsg = m.group(1)
-                            }
-                        }
-                    }
-                }
-            }
-
-            var jazoest = fallbackJazoest
-            m = Pattern.compile("name=\"jazoest\" value=\"(\\d+)\"").matcher(html)
-            if (m.find()) {
-                jazoest = m.group(1)
-            } else {
-                m = Pattern.compile("\"jazoest\":\"?(\\d+)\"?").matcher(html)
-                if (m.find()) {
-                    jazoest = m.group(1)
-                }
-            }
-
-            return Triple(lsd, fbDtsg, jazoest)
+            return Triple("", fallbackLsd, fallbackJazoest)
         }
 
-        /**
-         * CHUẨN HÓA COOKIE CHO INSTAGRAM APP NATIVE:
-         * - Tự động trích xuất ds_user_id từ sessionid nếu cookie nguồn thiếu ds_user_id.
-         * - Giữ nguyên toàn bộ token xác thực phiên App: sessionid, ds_user_id, csrftoken, mid, ig_did, datr, rur,...
-         */
         fun normalizeToIosCookie(rawCookie: String): String {
-            if (rawCookie.isBlank()) return ""
-            var cleaned = rawCookie.trim()
-            if (cleaned.startsWith("\"") && cleaned.endsWith("\"") && cleaned.length > 1) {
-                cleaned = cleaned.substring(1, cleaned.length - 1).trim()
-            }
-            if (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length > 1) {
-                cleaned = cleaned.substring(1, cleaned.length - 1).trim()
-            }
-
-            val cookiePairs = cleaned.split(";")
-                .map { it.trim() }
-                .filter { it.isNotBlank() && it.contains("=") }
-
-            val cookieMap = LinkedHashMap<String, String>()
-            for (pair in cookiePairs) {
-                val eqIdx = pair.indexOf('=')
-                if (eqIdx > 0) {
-                    val key = pair.substring(0, eqIdx).trim()
-                    val value = pair.substring(eqIdx + 1).trim()
-                    cookieMap[key] = value
-                }
-            }
-
-            // Nếu thiếu ds_user_id nhưng có sessionid chứa UID phía trước (vd: 32847204267%3A... hoặc 32847204267:...)
-            if (!cookieMap.containsKey("ds_user_id") && cookieMap.containsKey("sessionid")) {
-                val sVal = cookieMap["sessionid"].orEmpty()
-                val potentialUid = sVal.substringBefore("%3A").substringBefore(":")
-                if (potentialUid.isNotEmpty() && potentialUid.all { it.isDigit() }) {
-                    cookieMap["ds_user_id"] = potentialUid
-                }
-            }
-
-            return cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val unquoted = unquoteCookie(rawCookie)
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(unquoted)
+            return if (auth.isValid) auth.token else unquoted
         }
 
-        private fun unquoteCookie(cookie: String): String {
-            return try {
-                val pattern = Pattern.compile("%([0-9a-fA-F]{2})")
-                val matcher = pattern.matcher(cookie)
-                val sb = StringBuffer()
-                while (matcher.find()) {
-                    val hex = matcher.group(1)
-                    val ch = hex.toInt(16).toChar()
-                    matcher.appendReplacement(sb, Matcher.quoteReplacement(ch.toString()))
-                }
-                matcher.appendTail(sb)
-                sb.toString()
-            } catch (_: Exception) {
-                cookie
+        private fun unquoteCookie(raw: String): String {
+            var s = raw.trim()
+            if ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'"))) {
+                s = s.substring(1, s.length - 1).trim()
             }
+            return s
         }
 
-        private fun extractCsrfToken(cookie: String): String {
-            val matcher = Pattern.compile("csrftoken=([^;\\s]+)").matcher(cookie)
-            return if (matcher.find()) matcher.group(1).removeSurrounding("\"") else "missing"
-        }
-
-        private fun extractActorId(cookie: String): String {
-            val matcher = Pattern.compile("ds_user_id=(\\d+)").matcher(cookie)
-            if (matcher.find()) return matcher.group(1).orEmpty()
-            val rurMatcher = Pattern.compile("rur=[^,]+,(\\d+)").matcher(cookie)
-            if (rurMatcher.find()) return rurMatcher.group(1).orEmpty()
-            return "0"
+        private fun extractActorId(input: String): String {
+            val auth = IgTaToolClient.cookieOrTokenToIgt2(input)
+            if (auth.userId.isNotBlank()) return auth.userId
+            val m = Regex("ds_user_id=(\\d+)").find(input)
+            return m?.groupValues?.get(1) ?: ""
         }
 
         fun parseProxy(proxyStr: String?): ProxyConfig? {
-            if (proxyStr.isNullOrBlank()) return null
-            var s = proxyStr.trim()
-            if (s.isBlank()) return null
-            var proxyType = Proxy.Type.HTTP
-            if (s.contains("://")) {
-                val split = s.split("://", limit = 2)
-                if (split[0].lowercase().contains("socks")) {
-                    proxyType = Proxy.Type.SOCKS
-                }
-                s = split[1]
-            }
-            return try {
-                if (s.contains("@")) {
-                    val atParts = s.split("@", limit = 2)
-                    val auth = atParts[0].split(":", limit = 2)
-                    val hostPort = atParts[1].split(":", limit = 2)
-                    ProxyConfig(
-                        host = hostPort[0],
-                        port = hostPort[1].toInt(),
-                        username = auth.getOrNull(0),
-                        password = auth.getOrNull(1),
-                        type = proxyType
-                    )
-                } else {
-                    val parts = s.split(":")
-                    if (parts.size == 4) {
-                        ProxyConfig(
-                            host = parts[0],
-                            port = parts[1].toInt(),
-                            username = parts[2],
-                            password = parts[3],
-                            type = proxyType
-                        )
-                    } else if (parts.size == 2) {
-                        ProxyConfig(
-                            host = parts[0],
-                            port = parts[1].toInt(),
-                            type = proxyType
-                        )
-                    } else null
-                }
-            } catch (_: Exception) {
-                null
-            }
+            val raw = proxyStr?.trim().orEmpty()
+            if (raw.isBlank()) return null
+            val parts = raw.split(":")
+            if (parts.size < 2) return null
+            val host = parts[0].trim()
+            val port = parts[1].trim().toIntOrNull() ?: return null
+            if (host.isBlank() || port <= 0) return null
+            val user = parts.getOrNull(2)?.trim()?.takeIf { it.isNotBlank() }
+            val pass = parts.getOrNull(3)?.trim()?.takeIf { it.isNotBlank() }
+            return ProxyConfig(host = host, port = port, username = user, password = pass)
         }
 
-        private val sharedConnectionPool = ConnectionPool(15, 5, TimeUnit.MINUTES)
-        private val clientMap = ConcurrentHashMap<String, OkHttpClient>()
-
         fun buildOkHttpClient(proxyConfig: ProxyConfig? = null, timeoutSec: Long = 25L): OkHttpClient {
-            val key = "${proxyConfig?.type}:${proxyConfig?.host}:${proxyConfig?.port}:${proxyConfig?.username}_$timeoutSec"
-            return clientMap.getOrPut(key) {
-                val builder = OkHttpClient.Builder()
-                    .connectionPool(sharedConnectionPool)
-                    .connectTimeout(timeoutSec, TimeUnit.SECONDS)
-                    .readTimeout(timeoutSec, TimeUnit.SECONDS)
-                    .writeTimeout(timeoutSec, TimeUnit.SECONDS)
-                    .followRedirects(true)
-                    .followSslRedirects(true)
+            val builder = OkHttpClient.Builder()
+                .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
 
-                try {
-                    val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
-                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-                    })
-                    val sslContext = SSLContext.getInstance("TLS")
-                    sslContext.init(null, trustAllCerts, java.security.SecureRandom())
-                    builder.sslSocketFactory(sslContext.socketFactory, trustAllCerts[0] as X509TrustManager)
-                    builder.hostnameVerifier { _, _ -> true }
-                } catch (_: Exception) {}
-
-                if (proxyConfig != null && proxyConfig.host.isNotBlank() && proxyConfig.port > 0) {
-                    val proxy = Proxy(proxyConfig.type, InetSocketAddress(proxyConfig.host, proxyConfig.port))
-                    builder.proxy(proxy)
-                    if (!proxyConfig.username.isNullOrBlank()) {
-                        builder.proxyAuthenticator { _, response ->
-                            if (response.request.header("Proxy-Authorization") != null) {
-                                null
-                            } else {
-                                val credential = Credentials.basic(proxyConfig.username, proxyConfig.password.orEmpty())
-                                response.request.newBuilder()
-                                    .header("Proxy-Authorization", credential)
-                                    .build()
-                            }
-                        }
+            if (proxyConfig != null) {
+                builder.proxy(Proxy(proxyConfig.type, InetSocketAddress(proxyConfig.host, proxyConfig.port)))
+                if (!proxyConfig.username.isNullOrBlank()) {
+                    builder.proxyAuthenticator { _, response ->
+                        response.request.newBuilder()
+                            .header("Proxy-Authorization", Credentials.basic(proxyConfig.username, proxyConfig.password.orEmpty()))
+                            .build()
                     }
                 }
-                builder.build()
             }
+            return builder.build()
         }
 
         fun unescapeUnicode(str: String): String {
@@ -1283,15 +732,9 @@ class InstagramApiClient(
             }
         }
 
-
-
-        /**
-         * Lấy khóa mã hóa mật khẩu — 100% từ InstagramEngine gốc.
-         * POST /api/v1/qe/sync/ (body rỗng) → header ig-set-password-encryption-pub-key
-         */
         fun fetchPasswordEncryptionKey(client: OkHttpClient): Pair<Int, String>? {
             val endpoints = listOf(
-                "https://i.instagram.com/api/v1/qe/sync/",
+                "$BASE_URL/qe/sync/",
                 "https://i.instagram.com/api/v2/qe/sync/"
             )
             for (ep in endpoints) {
@@ -1300,12 +743,11 @@ class InstagramApiClient(
                         .url(ep)
                         .post(FormBody.Builder().build())
                         .header("User-Agent", IG_APP_UA)
-                        .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
                         .header("X-IG-Connection-Type", IG_CONN_TYPE)
                         .header("X-IG-Capabilities", IG_CAPABILITIES)
                         .build()
                     client.newCall(req).execute().use { res ->
-                        val pubKey   = res.header("ig-set-password-encryption-pub-key")
+                        val pubKey = res.header("ig-set-password-encryption-pub-key")
                         val keyIdStr = res.header("ig-set-password-encryption-key-id")
                         if (!pubKey.isNullOrEmpty() && !keyIdStr.isNullOrEmpty()) {
                             return Pair(keyIdStr.toInt(), pubKey)
@@ -1316,10 +758,6 @@ class InstagramApiClient(
             return null
         }
 
-        /**
-         * Mã hóa mật khẩu theo chuẩn Meta Hybrid RSA + AES-256-GCM (#PWD_INSTAGRAM:4:).
-         * Đóng gói nhị phân: [1][key_id][12B IV][2B length][RSA Encrypted AES Key][16B Tag][Ciphertext]
-         */
         fun encryptPassword(password: String, keyId: Int, publicKeyBase64OrPem: String): String {
             val timestampSeconds = System.currentTimeMillis() / 1000L
             val timestampStr = timestampSeconds.toString()
@@ -1333,9 +771,7 @@ class InstagramApiClient(
                 try {
                     val decodedBytes = android.util.Base64.decode(pemText, android.util.Base64.DEFAULT)
                     val decodedStr = String(decodedBytes, Charsets.UTF_8)
-                    if (decodedStr.contains("-----BEGIN")) {
-                        pemText = decodedStr
-                    }
+                    if (decodedStr.contains("-----BEGIN")) pemText = decodedStr
                 } catch (_: Exception) {}
             }
 
@@ -1378,12 +814,6 @@ class InstagramApiClient(
             return "#PWD_INSTAGRAM:4:$timestampStr:$b64Payload"
         }
 
-        /**
-         * Đăng nhập Instagram — 100% Instagram App REST API.
-         * Ưu tiên: CAA Bloks login → nếu fail → REST /accounts/login/
-         * Toàn bộ đều dùng i.instagram.com, KHÔNG dùng www.instagram.com.
-         * Hiển thị chính xác lỗi từ Instagram trả về.
-         */
         fun loginWithCredentials(
             usernameInput: String,
             passwordRaw: String,
@@ -1395,8 +825,6 @@ class InstagramApiClient(
 
             val cookieStore = ConcurrentHashMap<String, String>()
             val client = buildOkHttpClient(proxyConfig, timeoutSec = 30L).newBuilder()
-                .followRedirects(true)
-                .followSslRedirects(true)
                 .cookieJar(object : CookieJar {
                     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
                         for (c in cookies) cookieStore[c.name] = c.value
@@ -1409,7 +837,6 @@ class InstagramApiClient(
                 })
                 .build()
 
-            // 1. Lấy khóa mã hóa mật khẩu từ i.instagram.com/api/v2/qe/sync/
             val keyInfo = fetchPasswordEncryptionKey(client)
             val encPassword = if (keyInfo != null) {
                 try {
@@ -1421,161 +848,15 @@ class InstagramApiClient(
                 "#PWD_INSTAGRAM:0:${System.currentTimeMillis() / 1000L}:$passwordRaw"
             }
 
-            fun buildFinalCookie(): String {
+            fun buildFinalToken(): String {
                 val sb = StringBuilder()
                 cookieStore.forEach { (k, v) -> sb.append("$k=$v; ") }
                 return normalizeToIosCookie(sb.toString())
             }
 
-            // ─────────────────────────────────────────────────────────────────
-            // BƯỚC 2a: CAA Bloks Login (ưu tiên hàng đầu — đúng engine mới)
-            // ─────────────────────────────────────────────────────────────────
-            val waterfallId  = java.util.UUID.randomUUID().toString()
-            val familyDevId  = java.util.UUID.randomUUID().toString()
-            val deviceId     = "android-" + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16)
-
-            val caaParams = JSONObject().apply {
-                put("client_input_params", JSONObject().apply {
-                    put("contact_point", username)
-                    put("password", encPassword)
-                    put("login_source", "Login")
-                    put("device_id", deviceId)
-                    put("family_device_id", familyDevId)
-                    put("waterfall_id", waterfallId)
-                    put("access_flow_version", "F2_FLOW")
-                    put("credential_type", "password")
-                    put("headers_flow_mode", "regular")
-                })
-                put("server_params", JSONObject().apply {
-                    put("server_login_source", "Login")
-                    put("credential_type", "password")
-                })
-            }
-
-            val caaBody = FormBody.Builder()
-                .add("params", caaParams.toString())
-                .add("bk_client_context", "{\"bk_client_context\":{}}")
-                .add("bloks_versioning_id", "45a55ce624fec64fefb3d8756c602dc8992c3a37b12d5930263f35c6e8e8ce4a")
-                .build()
-
-            val caaReq = Request.Builder()
-                .url("$BASE_URL/bloks/async_action/com.bloks.www.bloks.caa.login.async.send_login_request/")
-                .post(caaBody)
-                .header("User-Agent", IG_APP_UA)
-                .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                .header("X-FB-Friendly-Name", "send_login_request")
-                .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                .header("X-IG-Capabilities", IG_CAPABILITIES)
-                .header("Accept-Language", "vi-VN, en-US")
-                .build()
-
-            val caaRaw = try {
-                client.newCall(caaReq).execute().use { it.body?.string() ?: "" }
-            } catch (_: Exception) { "" }
-
-            if (caaRaw.isNotBlank()) {
-                val sessionId = cookieStore["sessionid"]
-                val uid = Regex("""["'](?:user_id|pk|actor_id)["']\s*:\s*["']?(\d+)["']?""").find(caaRaw)?.groupValues?.get(1)
-                    ?: cookieStore["ds_user_id"] ?: ""
-
-                val caaCheckpoint = caaRaw.contains("checkpoint_required") || caaRaw.contains("checkpoint_url")
-                val caaTwoFactor  = caaRaw.contains("two_factor_required") || caaRaw.contains("two_factor_info")
-                val caaSuccess    = !sessionId.isNullOrEmpty() || uid.isNotEmpty()
-
-                if (caaSuccess && !caaCheckpoint && !caaTwoFactor) {
-                    val finalCookie = buildFinalCookie()
-                    val checkInfo = try { checkCookieIg(finalCookie, proxy) } catch (_: Exception) { CookieCheckResult(isLive = true) }
-                    return IgLoginResult(
-                        isSuccess = true,
-                        userId = uid.ifBlank { checkInfo.userId },
-                        username = checkInfo.username.ifBlank { username },
-                        fullName = checkInfo.fullName,
-                        cookie = finalCookie,
-                        avatarUrl = checkInfo.profilePicUrl,
-                        message = "Đăng nhập thành công",
-                        rawResponse = caaRaw
-                    )
-                }
-
-                if (caaCheckpoint) {
-                    // Trả về lỗi chính xác từ Instagram
-                    val errMsg = try {
-                        val j = JSONObject(caaRaw)
-                        j.optString("message", "").ifBlank {
-                            j.optJSONObject("challenge")?.optString("api_path", "") ?: ""
-                        }.ifBlank { "Tài khoản bị checkpoint. Vui lòng xác minh tại Instagram." }
-                    } catch (_: Exception) { "Tài khoản bị checkpoint. Vui lòng xác minh tại Instagram." }
-                    return IgLoginResult(isSuccess = false, message = errMsg, rawResponse = caaRaw)
-                }
-
-                if (caaTwoFactor) {
-                    val caaJson = try { JSONObject(caaRaw) } catch (_: Exception) { null }
-                    val twoFaInfo = caaJson?.optJSONObject("two_factor_info")
-                    val identifier = twoFaInfo?.optString("two_factor_identifier").orEmpty()
-                    val secretClean = twoFaSecret?.trim().orEmpty()
-
-                    if (secretClean.isNotBlank()) {
-                        val otpCode = if (secretClean.length == 6 && secretClean.all { it.isDigit() }) secretClean
-                                      else TotpGenerator.generateTotp(secretClean)
-
-                        if (otpCode.isNotBlank()) {
-                            val twoFaBody = FormBody.Builder()
-                                .add("username", username)
-                                .add("verification_code", otpCode)
-                                .add("two_factor_identifier", identifier)
-                                .add("trust_this_device", "1")
-                                .add("device_id", deviceId)
-                                .build()
-
-                            val twoFaReq = Request.Builder()
-                                .url("$BASE_URL/accounts/two_factor_login/")
-                                .post(twoFaBody)
-                                .header("User-Agent", IG_APP_UA)
-                                .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
-                                .header("X-IG-Connection-Type", IG_CONN_TYPE)
-                                .header("X-IG-Capabilities", IG_CAPABILITIES)
-                                .build()
-
-                            val twoFaRaw = try {
-                                client.newCall(twoFaReq).execute().use { it.body?.string() ?: "" }
-                            } catch (e: Exception) {
-                                return IgLoginResult(isSuccess = false, isTwoFactorRequired = true,
-                                    message = "Lỗi kết nối 2FA: ${e.message}")
-                            }
-
-                            val twoFaJson = try { JSONObject(twoFaRaw) } catch (_: Exception) { null }
-                            val loggedIn2fa = twoFaJson?.optJSONObject("logged_in_user")
-                            if (loggedIn2fa != null) {
-                                val finalCookie = buildFinalCookie()
-                                val checkInfo = try { checkCookieIg(finalCookie, proxy) } catch (_: Exception) { CookieCheckResult(isLive = true) }
-                                return IgLoginResult(
-                                    isSuccess = true,
-                                    userId = loggedIn2fa.optString("pk", "").ifBlank { checkInfo.userId },
-                                    username = loggedIn2fa.optString("username", "").ifBlank { checkInfo.username }.ifBlank { username },
-                                    fullName = checkInfo.fullName,
-                                    cookie = finalCookie,
-                                    avatarUrl = loggedIn2fa.optString("profile_pic_url", "").ifBlank { checkInfo.profilePicUrl },
-                                    message = "Xác thực 2FA thành công",
-                                    rawResponse = twoFaRaw
-                                )
-                            }
-                            // Hiển thị lỗi chính xác từ Instagram
-                            val err2fa = twoFaJson?.optString("message", "").orEmpty()
-                                .ifBlank { "Mã 2FA không chính xác hoặc đã hết hạn" }
-                            return IgLoginResult(isSuccess = false, isTwoFactorRequired = true,
-                                message = err2fa, rawResponse = twoFaRaw)
-                        }
-                    }
-                    return IgLoginResult(isSuccess = false, isTwoFactorRequired = true,
-                        message = "Tài khoản yêu cầu mã 2FA. Vui lòng nhập 2FA Secret hoặc OTP 6 số!")
-                }
-            }
-
-            // ─────────────────────────────────────────────────────────────────
-            // BƯỚC 2b: REST Login fallback — i.instagram.com/api/v1/accounts/login/
-            // ─────────────────────────────────────────────────────────────────
-            val phoneId = java.util.UUID.randomUUID().toString()
-            val guid    = java.util.UUID.randomUUID().toString()
+            val deviceId = "android-${UUID.randomUUID().toString().replace("-", "").take(16)}"
+            val phoneId = UUID.randomUUID().toString()
+            val guid = UUID.randomUUID().toString()
 
             val restBody = FormBody.Builder()
                 .add("username", username)
@@ -1590,7 +871,6 @@ class InstagramApiClient(
                 .url("$BASE_URL/accounts/login/")
                 .post(restBody)
                 .header("User-Agent", IG_APP_UA)
-                .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
                 .header("X-IG-Connection-Type", IG_CONN_TYPE)
                 .header("X-IG-Capabilities", IG_CAPABILITIES)
                 .header("Accept-Language", "vi-VN, en-US")
@@ -1600,24 +880,24 @@ class InstagramApiClient(
             val restJson: JSONObject?
             try {
                 val restRes = client.newCall(restReq).execute()
-                restRaw  = restRes.body?.string().orEmpty()
+                restRaw = restRes.body?.string().orEmpty()
                 restJson = try { JSONObject(restRaw) } catch (_: Exception) { null }
             } catch (e: Exception) {
                 return IgLoginResult(isSuccess = false, message = "Lỗi kết nối: ${e.message}")
             }
 
             val loggedInUser = restJson?.optJSONObject("logged_in_user")
-            val isTwoFactor  = restJson?.optBoolean("two_factor_required", false) == true
+            val isTwoFactor = restJson?.optBoolean("two_factor_required", false) == true
 
             if (loggedInUser != null) {
-                val finalCookie = buildFinalCookie()
-                val checkInfo = try { checkCookieIg(finalCookie, proxy) } catch (_: Exception) { CookieCheckResult(isLive = true) }
+                val finalToken = buildFinalToken()
+                val checkInfo = try { checkCookieIg(finalToken, proxy) } catch (_: Exception) { CookieCheckResult(isLive = true) }
                 return IgLoginResult(
                     isSuccess = true,
                     userId = loggedInUser.optString("pk", "").ifBlank { checkInfo.userId },
                     username = loggedInUser.optString("username", "").ifBlank { checkInfo.username }.ifBlank { username },
                     fullName = loggedInUser.optString("full_name", "").ifBlank { checkInfo.fullName },
-                    cookie = finalCookie,
+                    cookie = finalToken,
                     avatarUrl = loggedInUser.optString("profile_pic_url", "").ifBlank { checkInfo.profilePicUrl },
                     message = "Đăng nhập thành công",
                     rawResponse = restRaw
@@ -1625,13 +905,13 @@ class InstagramApiClient(
             }
 
             if (isTwoFactor) {
-                val twoFaInfo   = restJson?.optJSONObject("two_factor_info")
-                val identifier  = twoFaInfo?.optString("two_factor_identifier").orEmpty()
+                val twoFaInfo = restJson?.optJSONObject("two_factor_info")
+                val identifier = twoFaInfo?.optString("two_factor_identifier").orEmpty()
                 val secretClean = twoFaSecret?.trim().orEmpty()
 
                 if (secretClean.isNotBlank()) {
                     val otpCode = if (secretClean.length == 6 && secretClean.all { it.isDigit() }) secretClean
-                                  else TotpGenerator.generateTotp(secretClean)
+                    else TotpGenerator.generateTotp(secretClean)
 
                     if (otpCode.isNotBlank()) {
                         val twoFaBody = FormBody.Builder()
@@ -1647,7 +927,6 @@ class InstagramApiClient(
                             .url("$BASE_URL/accounts/two_factor_login/")
                             .post(twoFaBody)
                             .header("User-Agent", IG_APP_UA)
-                            .header("X-IG-App-ID", IG_APP_ID_PRIVATE)
                             .header("X-IG-Connection-Type", IG_CONN_TYPE)
                             .header("X-IG-Capabilities", IG_CAPABILITIES)
                             .build()
@@ -1655,38 +934,46 @@ class InstagramApiClient(
                         val twoFaRaw = try {
                             client.newCall(twoFaReq).execute().use { it.body?.string() ?: "" }
                         } catch (e: Exception) {
-                            return IgLoginResult(isSuccess = false, isTwoFactorRequired = true,
-                                message = "Lỗi kết nối 2FA: ${e.message}")
+                            return IgLoginResult(
+                                isSuccess = false,
+                                isTwoFactorRequired = true,
+                                message = "Lỗi kết nối 2FA: ${e.message}"
+                            )
                         }
 
-                        val twoFaJson   = try { JSONObject(twoFaRaw) } catch (_: Exception) { null }
+                        val twoFaJson = try { JSONObject(twoFaRaw) } catch (_: Exception) { null }
                         val loggedIn2fa = twoFaJson?.optJSONObject("logged_in_user")
                         if (loggedIn2fa != null) {
-                            val finalCookie = buildFinalCookie()
-                            val checkInfo = try { checkCookieIg(finalCookie, proxy) } catch (_: Exception) { CookieCheckResult(isLive = true) }
+                            val finalToken = buildFinalToken()
+                            val checkInfo = try { checkCookieIg(finalToken, proxy) } catch (_: Exception) { CookieCheckResult(isLive = true) }
                             return IgLoginResult(
                                 isSuccess = true,
                                 userId = loggedIn2fa.optString("pk", "").ifBlank { checkInfo.userId },
                                 username = loggedIn2fa.optString("username", "").ifBlank { username },
                                 fullName = loggedIn2fa.optString("full_name", "").ifBlank { checkInfo.fullName },
-                                cookie = finalCookie,
+                                cookie = finalToken,
                                 avatarUrl = loggedIn2fa.optString("profile_pic_url", "").ifBlank { checkInfo.profilePicUrl },
                                 message = "Xác thực 2FA thành công",
                                 rawResponse = twoFaRaw
                             )
                         }
-                        // Hiển thị chính xác lỗi 2FA từ Instagram
                         val err2fa = twoFaJson?.optString("message", "").orEmpty()
                             .ifBlank { "Mã 2FA không chính xác hoặc đã hết hạn" }
-                        return IgLoginResult(isSuccess = false, isTwoFactorRequired = true,
-                            message = err2fa, rawResponse = twoFaRaw)
+                        return IgLoginResult(
+                            isSuccess = false,
+                            isTwoFactorRequired = true,
+                            message = err2fa,
+                            rawResponse = twoFaRaw
+                        )
                     }
                 }
-                return IgLoginResult(isSuccess = false, isTwoFactorRequired = true,
-                    message = "Tài khoản yêu cầu mã 2FA. Vui lòng nhập 2FA Secret hoặc OTP 6 số!")
+                return IgLoginResult(
+                    isSuccess = false,
+                    isTwoFactorRequired = true,
+                    message = "Tài khoản yêu cầu mã 2FA. Vui lòng nhập 2FA Secret hoặc OTP 6 số!"
+                )
             }
 
-            // Hiển thị chính xác lỗi từ Instagram trả về
             val igError = restJson?.optString("message", "").orEmpty().ifBlank {
                 restJson?.optString("error_type", "").orEmpty()
             }.ifBlank {
@@ -1696,9 +983,6 @@ class InstagramApiClient(
             return IgLoginResult(isSuccess = false, message = igError, rawResponse = restRaw)
         }
 
-        /**
-         * Tự động re-login khi cookie bị hết hạn/văng phiên.
-         */
         fun reloginIfExpired(account: com.cayxu.app.data.local.InstagramAccount, context: android.content.Context): Boolean {
             if (account.password.isBlank()) return false
             val loginRes = loginWithCredentials(
