@@ -11,7 +11,7 @@
 -allowaccessmodification
 -overloadaggressively
 -repackageclasses ''
--optimizationpasses 7
+-optimizationpasses 10
 
 # Xáo trộn và làm phẳng cấu trúc opcode bên trong hàm (Smali Control Flow & Inlining)
 -mergeinterfacesaggressively

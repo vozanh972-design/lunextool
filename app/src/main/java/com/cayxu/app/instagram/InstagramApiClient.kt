@@ -1,6 +1,7 @@
 package com.cayxu.app.instagram
 
 import com.cayxu.app.automation.instagram.IgTaToolClient
+import com.cayxu.app.facebook.TotpGenerator
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Credentials
