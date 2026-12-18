@@ -986,55 +986,64 @@ fun GolikeAccountScreen(navController: NavController) {
                                 if (!IgTaToolClient.isValidCookieOrToken(rawCookie)) {
                                     continue
                                 }
-                                val normalizedToken = IgTaToolClient.cookieOrTokenToIgt2(rawCookie).token.ifBlank { rawCookie }
+                                val auth = IgTaToolClient.cookieOrTokenToIgt2(rawCookie)
+                                val normalizedToken = auth.token.ifBlank { rawCookie }
 
                                 val client = IgTaToolClient.buildClient(proxyStr)
                                 val info = IgTaToolClient.checkCookieIg(client, normalizedToken)
+                                val finalUid = info.userId.ifBlank { auth.userId }
+                                val finalUsername = info.username.ifBlank {
+                                    IgTaToolClient.extractUsernameFromInput(rawCookie)
+                                }.ifBlank {
+                                    if (finalUid.isNotBlank()) "uid_$finalUid" else ""
+                                }
 
-                                if (info.isLive && info.username.isNotBlank()) {
+                                if (finalUsername.isNotBlank()) {
                                     val tokens = IgTaToolClient.extractPageTokens(
                                         client = client,
                                         cookie = normalizedToken
                                     )
-                                    val dev = InstagramApiClient.getDeviceProfileFor(info.userId)
-                                    val pic = try {
-                                        InstagramApiClient.fetchProfilePic(info.username, normalizedToken, proxyStr)
-                                    } catch (_: Exception) { null }
+                                    val dev = InstagramApiClient.getDeviceProfileFor(finalUid)
+                                    val pic = if (info.isLive) {
+                                        try {
+                                            InstagramApiClient.fetchProfilePic(finalUsername, normalizedToken, proxyStr)
+                                        } catch (_: Exception) { null }
+                                    } else null
 
                                     withContext(Dispatchers.Main) {
                                         // 1. Cập nhật phiên đăng nhập vào kho chung InstagramAccountsStore (để XSMM cũng dùng được không cần đăng nhập lại)
                                         InstagramAccountsStore.addAccount(
                                             context,
                                             InstagramAccount(
-                                                username = info.username,
-                                                userId = info.userId,
-                                                cookie = rawCookie,
+                                                username = finalUsername,
+                                                userId = finalUid,
+                                                cookie = normalizedToken,
                                                 userAgent = dev.userAgent,
                                                 proxy = proxyStr.orEmpty(),
-                                                fullName = info.username,
+                                                fullName = info.fullName.ifBlank { finalUsername },
                                                 avatar = pic.orEmpty(),
                                                 fbDtsg = tokens.dtsg,
                                                 lsd = tokens.lsd,
-                                                isLive = true
+                                                isLive = info.isLive
                                             )
                                         )
 
                                         // 2. Thêm vào danh sách quản lý riêng của Golike IG
                                         val gAcc = GolikeAccount(
-                                            id = info.username,
+                                            id = finalUsername,
                                             platform = "instagram",
-                                            username = info.username,
+                                            username = finalUsername,
                                             avatar = pic.orEmpty(),
-                                            isLive = true,
+                                            isLive = info.isLive,
                                             proxy = proxyStr.orEmpty(),
-                                            cookie = rawCookie,
-                                            userId = info.userId,
+                                            cookie = normalizedToken,
+                                            userId = finalUid,
                                             fbDtsg = tokens.dtsg,
                                             lsd = tokens.lsd,
-                                            lastStatus = "Sẵn sàng làm job"
+                                            lastStatus = if (info.isLive) "Sẵn sàng làm job" else (info.errorMessage ?: "Cookie DIE / Checkpoint")
                                         )
                                         GolikeAccountsStore.addOrUpdateAccount(context, gAcc)
-                                        addedAccounts.add(info.username)
+                                        addedAccounts.add(if (info.isLive) finalUsername else "$finalUsername (DIE)")
                                     }
                                 } else {
                                     hasCheckpointOrDie = true

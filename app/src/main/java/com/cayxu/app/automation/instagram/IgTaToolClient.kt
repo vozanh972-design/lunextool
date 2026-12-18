@@ -66,6 +66,17 @@ object IgTaToolClient {
         return trimmed.contains("sessionid=") && (trimmed.contains("ds_user_id=") || cookieOrTokenToIgt2(trimmed).isValid)
     }
 
+    fun extractUsernameFromInput(rawInput: String): String {
+        val trimmed = rawInput.trim()
+        if (trimmed.contains("|") && !trimmed.startsWith("Bearer ", ignoreCase = true)) {
+            val first = trimmed.substringBefore("|").trim().removePrefix("@")
+            if (first.isNotBlank() && !first.contains("=") && !first.contains("IGT:2:", ignoreCase = true) && !first.contains(" ")) {
+                return first
+            }
+        }
+        return ""
+    }
+
     fun cookieOrTokenToIgt2(rawInput: String): Igt2Auth {
         val cleaned = rawInput.trim().trim('"').trim('\'')
         if (cleaned.isBlank()) return Igt2Auth("", "", "", "", rawInput)
@@ -311,27 +322,28 @@ object IgTaToolClient {
             return IgCookieInfo(false, userId = auth.userId, errorMessage = "Lỗi kết nối mạng/Proxy", rawJson = body)
         }
 
-        val lower = body.lowercase()
-        if (lower.contains("challenge_required") || lower.contains("checkpoint_required")) {
-            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Dính Checkpoint / Xác minh danh tính", rawJson = body)
-        }
-        if (lower.contains("login_required") || lower.contains("user_has_logged_out") || code == 401) {
-            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Token/Cookie DIE hoặc đã đăng xuất", rawJson = body)
-        }
-        if (lower.contains("suspended") || lower.contains("disabled")) {
-            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Tài khoản bị khóa / đình chỉ", rawJson = body)
-        }
-        if (lower.contains("sorry, this content isn't available")) {
-            return IgCookieInfo(false, userId = auth.userId, errorMessage = "Token bị từ chối (content unavailable)", rawJson = body)
-        }
+        val json = try { JSONObject(body) } catch (_: Exception) { null }
+        val userObj = json?.optJSONObject("user")
+        val statusStr = json?.optString("status", "")?.lowercase().orEmpty()
+        val msgStr = json?.optString("message", "")?.lowercase().orEmpty()
+        val errType = json?.optString("error_type", "")?.lowercase().orEmpty()
 
-        return try {
-            val json = JSONObject(body)
-            val userObj = json.optJSONObject("user")
-            if (code == 200 && userObj != null) {
-                val uname = userObj.optString("username", "")
-                val pk = userObj.optString("pk", auth.userId).ifBlank { auth.userId }
-                IgCookieInfo(
+        val isBlockedError = msgStr.contains("challenge_required") ||
+            msgStr.contains("checkpoint_required") ||
+            msgStr.contains("login_required") ||
+            msgStr.contains("user_has_logged_out") ||
+            errType.contains("checkpoint") ||
+            errType.contains("challenge") ||
+            errType.contains("login_required") ||
+            errType.contains("disabled") ||
+            errType.contains("suspended")
+
+        // Nếu HTTP 200 và có object `user` hợp lệ (không bị fail/challenge/login_required) -> chắc chắn LIVE
+        if (code == 200 && userObj != null && statusStr != "fail" && !isBlockedError) {
+            val uname = userObj.optString("username", "")
+            val pk = userObj.optString("pk", auth.userId).ifBlank { auth.userId }
+            if (uname.isNotBlank() || pk.isNotBlank()) {
+                return IgCookieInfo(
                     isLive = true,
                     username = uname,
                     userId = pk,
@@ -342,13 +354,23 @@ object IgTaToolClient {
                     phoneNumber = userObj.optString("phone_number", ""),
                     rawJson = body
                 )
-            } else {
-                val msg = json.optString("message", "").ifBlank { "HTTP $code: Tài khoản không hoạt động" }
-                IgCookieInfo(false, userId = auth.userId, errorMessage = msg, rawJson = body)
             }
-        } catch (e: Exception) {
-            IgCookieInfo(false, userId = auth.userId, errorMessage = "Lỗi phân tích JSON: ${e.message}", rawJson = body)
         }
+
+        val lower = body.lowercase()
+        val errorMsg = when {
+            msgStr.contains("challenge_required") || msgStr.contains("checkpoint_required") ||
+                errType.contains("checkpoint") || errType.contains("challenge") ||
+                lower.contains("\"challenge_url\"") -> "Dính Checkpoint / Xác minh danh tính"
+            msgStr.contains("login_required") || msgStr.contains("user_has_logged_out") ||
+                errType.contains("login_required") || code == 401 -> "Token/Cookie DIE hoặc đã đăng xuất"
+            errType.contains("disabled") || errType.contains("suspended") ||
+                msgStr.contains("suspended") || msgStr.contains("disabled") -> "Tài khoản bị khóa / đình chỉ"
+            lower.contains("sorry, this content isn't available") -> "Token bị từ chối (content unavailable)"
+            else -> json?.optString("message", "")?.takeIf { it.isNotBlank() }
+                ?: "HTTP $code: Tài khoản DIE hoặc không hoạt động"
+        }
+        return IgCookieInfo(false, userId = auth.userId, errorMessage = errorMsg, rawJson = body)
     }
 
     // Giữ stub tương thích cho các chỗ cũ còn gọi extractPageTokens (không còn cào web)
