@@ -108,27 +108,39 @@ object IgTaToolClient {
         return "Bearer IGT:2:$encoded" to uid
     }
 
-    private fun md5Hex(input: String): String {
-        val bytes = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
+    private fun sha256Hex(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    private fun deterministicUuid(seed: String): String {
-        val hex = md5Hex("ig_uuid_$seed")
-        return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}"
+    private fun uuidFromHex32(hex32: String): String {
+        return "${hex32.substring(0, 8)}-${hex32.substring(8, 12)}-${hex32.substring(12, 16)}-${hex32.substring(16, 20)}-${hex32.substring(20, 32)}"
     }
 
     private fun getAppHeaders(bearerToken: String, uid: String): Headers {
-        val seed = uid.ifBlank { "default" }
+        val seed = sha256Hex(uid.ifBlank { "default" })
+        val deviceId = uuidFromHex32(seed.substring(0, 32))
+        val familyDeviceId = uuidFromHex32(seed.substring(32, 64))
+        val pigeonSessionId = "UFS-${uuidFromHex32(seed.substring(16, 48))}-0"
         return Headers.Builder()
-            .add("User-Agent", APP_USER_AGENT)
             .add("Authorization", bearerToken)
-            .add("X-IG-App-ID", IG_APP_ID)
-            .add("X-IG-Device-ID", deterministicUuid(seed))
-            .add("X-IG-Android-ID", "android-${md5Hex(seed).take(16)}")
-            .add("X-IG-Capabilities", "3brTv10=")
-            .add("X-IG-Connection-Type", "WIFI")
+            .add("User-Agent", APP_USER_AGENT)
+            .add("Accept", "*/*")
             .add("Accept-Language", "vi-VN, en-US")
+            .add("X-IG-App-Locale", "vi_VN")
+            .add("X-IG-Device-Locale", "vi_VN")
+            .add("X-IG-Mapped-Locale", "vi_VN")
+            .add("X-IG-Connection-Type", "WIFI")
+            .add("X-IG-Capabilities", "3brTv10=")
+            .add("X-IG-Device-ID", deviceId)
+            .add("X-IG-Family-Device-ID", familyDeviceId)
+            .add("X-IG-Android-ID", "android-${seed.take(16)}")
+            .add("X-Pigeon-Session-Id", pigeonSessionId)
+            .add("X-IG-WWW-Claim", "0")
+            .add("X-FB-HTTP-Engine", "Liger")
+            .add("X-FB-Client-IP", "True")
+            .add("X-FB-Server-Cluster", "True")
+            .add("Connection", "close")
             .build()
     }
 
