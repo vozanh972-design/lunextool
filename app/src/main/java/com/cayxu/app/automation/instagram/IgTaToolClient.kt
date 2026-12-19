@@ -117,6 +117,10 @@ object IgTaToolClient {
         return "${hex32.substring(0, 8)}-${hex32.substring(8, 12)}-${hex32.substring(12, 16)}-${hex32.substring(16, 20)}-${hex32.substring(20, 32)}"
     }
 
+    private fun deterministicUuid(seed: String): String {
+        return uuidFromHex32(sha256Hex(seed.ifBlank { "default" }).substring(0, 32))
+    }
+
     private fun getAppHeaders(bearerToken: String, uid: String): Headers {
         val seed = sha256Hex(uid.ifBlank { "default" })
         val deviceId = uuidFromHex32(seed.substring(0, 32))
