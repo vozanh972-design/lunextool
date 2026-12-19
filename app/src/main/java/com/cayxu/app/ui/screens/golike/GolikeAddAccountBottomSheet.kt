@@ -544,68 +544,57 @@ fun GolikeAddAccountBottomSheet(
                                 for (line in lines) {
                                     var rawCookie = ""
                                     var proxyStr: String? = null
-                                    val lastPipeIndex = line.lastIndexOf("|")
-                                    val maybeProxy = if (lastPipeIndex >= 0) line.substring(lastPipeIndex + 1).trim() else ""
-                                    if (lastPipeIndex >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) {
+                                    if (line.contains("|")) {
+                                        val lastPipeIndex = line.lastIndexOf("|")
                                         rawCookie = line.substring(0, lastPipeIndex).trim()
-                                        proxyStr = maybeProxy.takeIf { it.isNotBlank() }
+                                        proxyStr = line.substring(lastPipeIndex + 1).trim().takeIf { it.isNotBlank() }
                                     } else {
                                         rawCookie = line
                                     }
 
-                                    if (!IgTaToolClient.isValidCookieOrToken(rawCookie)) {
+                                    if (!rawCookie.contains("sessionid") || !rawCookie.contains("ds_user_id") || !rawCookie.contains("csrftoken")) {
                                         continue
                                     }
-                                    val auth = IgTaToolClient.cookieOrTokenToIgt2(rawCookie)
-                                    val normalizedToken = auth.token.ifBlank { rawCookie }
 
                                     val igClient = IgTaToolClient.buildClient(proxyStr)
-                                    val info = IgTaToolClient.checkCookieIg(igClient, normalizedToken)
-                                    val finalUid = info.userId.ifBlank { auth.userId }
-                                    val finalUsername = info.username.ifBlank {
-                                        IgTaToolClient.extractUsernameFromInput(rawCookie)
-                                    }.ifBlank {
-                                        if (finalUid.isNotBlank()) "uid_$finalUid" else ""
-                                    }
+                                    val info = IgTaToolClient.checkCookieIg(igClient, rawCookie)
 
-                                    if (finalUsername.isNotBlank()) {
+                                    if (info.isLive && info.username.isNotBlank()) {
                                         val tokens = IgTaToolClient.extractPageTokens(
                                             client = igClient,
-                                            cookie = normalizedToken
+                                            cookie = rawCookie,
+                                            targetUrl = "https://www.instagram.com/"
                                         )
-                                        val dev = InstagramApiClient.getDeviceProfileFor(finalUid)
-                                        val pic = if (info.isLive) {
-                                            try {
-                                                InstagramApiClient.fetchProfilePic(finalUsername, normalizedToken, proxyStr)
-                                            } catch (_: Exception) { null }
-                                        } else null
+                                        val dev = InstagramApiClient.getDeviceProfileFor(info.userId)
+                                        val pic = try {
+                                            InstagramApiClient.fetchProfilePic(info.username, rawCookie, proxyStr)
+                                        } catch (_: Exception) { null }
 
                                         val igAcc = InstagramAccount(
-                                            username = finalUsername,
-                                            userId = finalUid,
-                                            cookie = normalizedToken,
+                                            username = info.username,
+                                            userId = info.userId,
+                                            cookie = rawCookie,
                                             userAgent = dev.userAgent,
                                             proxy = proxyStr.orEmpty(),
-                                            fullName = info.fullName.ifBlank { finalUsername },
+                                            fullName = info.username,
                                             avatar = pic.orEmpty(),
                                             fbDtsg = tokens.dtsg,
                                             lsd = tokens.lsd,
-                                            isLive = info.isLive
+                                            isLive = true
                                         )
                                         InstagramAccountsStore.addAccount(context, igAcc)
 
-                                        val matchedGolikeId = remoteIgList[finalUsername.lowercase()] ?: remoteIgList[finalUid] ?: ""
+                                        val matchedGolikeId = remoteIgList[info.username.lowercase()] ?: remoteIgList[info.userId] ?: ""
                                         val gAcc = GolikeAccount(
-                                            id = finalUsername,
+                                            id = info.username,
                                             platform = "instagram",
-                                            username = finalUsername,
+                                            username = info.username,
                                             avatar = pic.orEmpty(),
-                                            isLive = info.isLive,
+                                            isLive = true,
                                             isGolikeLinked = matchedGolikeId.isNotBlank(),
                                             golikeAccountId = matchedGolikeId,
                                             proxy = proxyStr.orEmpty(),
-                                            lastStatus = if (!info.isLive) (info.errorMessage ?: "Cookie DIE / Checkpoint")
-                                            else if (matchedGolikeId.isNotBlank()) "Đã liên kết Golike • Sẵn sàng" else "Đã thêm nick • Sẵn sàng làm job"
+                                            lastStatus = if (matchedGolikeId.isNotBlank()) "Đã liên kết Golike • Sẵn sàng" else "Đã thêm nick • Sẵn sàng làm job"
                                         )
                                         GolikeAccountsStore.addOrUpdateAccount(context, gAcc)
                                         addedCount++

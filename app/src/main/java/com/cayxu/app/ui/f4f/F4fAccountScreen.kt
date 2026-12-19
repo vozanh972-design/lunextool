@@ -532,14 +532,12 @@ fun F4fAccountScreen(navController: NavController) {
 
                     val lines = rawInput.lines().map { it.trim() }.filter { it.isNotBlank() }
                     val hasValid = lines.any { line ->
-                        val lastPipe = line.lastIndexOf("|")
-                        val maybeProxy = if (lastPipe >= 0) line.substring(lastPipe + 1).trim() else ""
-                        val c = if (lastPipe >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) line.substring(0, lastPipe).trim() else line
-                        IgTaToolClient.isValidCookieOrToken(c)
+                        val c = if (line.contains("|")) line.substring(0, line.lastIndexOf("|")).trim() else line
+                        c.contains("sessionid") && c.contains("ds_user_id") && c.contains("csrftoken")
                     }
 
                     if (!hasValid) {
-                        Toast.makeText(context, "Thiếu Cookie hợp lệ (sessionid, ds_user_id) hoặc Token Bearer IGT:2", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "Cookie thiếu các trường bắt buộc (cần có sessionid, ds_user_id, csrftoken)", Toast.LENGTH_LONG).show()
                         return@F4fIgAddSheet
                     }
 
@@ -552,59 +550,49 @@ fun F4fAccountScreen(navController: NavController) {
                             for (line in lines) {
                                 var rawCookie = ""
                                 var proxyStr: String? = null
-                                val lastPipeIndex = line.lastIndexOf("|")
-                                val maybeProxy = if (lastPipeIndex >= 0) line.substring(lastPipeIndex + 1).trim() else ""
-                                if (lastPipeIndex >= 0 && maybeProxy.matches(Regex("^[^:\\s]+:\\d{2,5}(?::.*)?$"))) {
+                                if (line.contains("|")) {
+                                    val lastPipeIndex = line.lastIndexOf("|")
                                     rawCookie = line.substring(0, lastPipeIndex).trim()
-                                    proxyStr = maybeProxy.takeIf { it.isNotBlank() }
+                                    proxyStr = line.substring(lastPipeIndex + 1).trim().takeIf { it.isNotBlank() }
                                 } else {
                                     rawCookie = line
                                 }
 
-                                if (!IgTaToolClient.isValidCookieOrToken(rawCookie)) {
+                                if (!rawCookie.contains("sessionid") || !rawCookie.contains("ds_user_id") || !rawCookie.contains("csrftoken")) {
                                     continue
                                 }
-                                val auth = IgTaToolClient.cookieOrTokenToIgt2(rawCookie)
-                                val normalizedToken = auth.token.ifBlank { rawCookie }
 
                                 val client = IgTaToolClient.buildClient(proxyStr)
-                                val info = IgTaToolClient.checkCookieIg(client, normalizedToken)
-                                val finalUid = info.userId.ifBlank { auth.userId }
-                                val finalUsername = info.username.ifBlank {
-                                    IgTaToolClient.extractUsernameFromInput(rawCookie)
-                                }.ifBlank {
-                                    if (finalUid.isNotBlank()) "uid_$finalUid" else ""
-                                }
+                                val info = IgTaToolClient.checkCookieIg(client, rawCookie)
 
-                                if (finalUsername.isNotBlank()) {
+                                if (info.isLive && info.username.isNotBlank()) {
                                     val tokens = IgTaToolClient.extractPageTokens(
                                         client = client,
-                                        cookie = normalizedToken
+                                        cookie = rawCookie,
+                                        targetUrl = "https://www.instagram.com/"
                                     )
-                                    val dev = InstagramApiClient.getDeviceProfileFor(finalUid)
-                                    val pic = if (info.isLive) {
-                                        try {
-                                            InstagramApiClient.fetchProfilePic(finalUsername, normalizedToken, proxyStr)
-                                        } catch (_: Exception) { null }
-                                    } else null
+                                    val dev = InstagramApiClient.getDeviceProfileFor(info.userId)
+                                    val pic = try {
+                                        InstagramApiClient.fetchProfilePic(info.username, rawCookie, proxyStr)
+                                    } catch (_: Exception) { null }
 
                                     withContext(Dispatchers.Main) {
                                         InstagramAccountsStore.addAccount(
                                             context,
                                             InstagramAccount(
-                                                username = finalUsername,
-                                                userId = finalUid,
-                                                cookie = normalizedToken,
+                                                username = info.username,
+                                                userId = info.userId,
+                                                cookie = rawCookie,
                                                 userAgent = dev.userAgent,
                                                 proxy = proxyStr.orEmpty(),
-                                                fullName = info.fullName.ifBlank { finalUsername },
+                                                fullName = info.username,
                                                 avatar = pic.orEmpty(),
                                                 fbDtsg = tokens.dtsg,
                                                 lsd = tokens.lsd,
-                                                isLive = info.isLive
+                                                isLive = true
                                             )
                                         )
-                                        addedAccounts.add(if (info.isLive) finalUsername else "$finalUsername (DIE)")
+                                        addedAccounts.add(info.username)
                                     }
                                 }
                             }
