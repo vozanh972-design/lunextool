@@ -844,7 +844,7 @@ class InstagramApiClient(
          * 2. Bóc tách username, userId, fb_dtsg, lsd chuẩn xác 100%
          */
         fun checkCookieIg(cookie: String, proxy: String? = null): CookieCheckResult {
-            val unquoted = normalizeToIosCookie(unquoteCookie(cookie))
+            val unquoted = if (cookie.trim().startsWith("Bearer IGT:2:")) cookie.trim() else normalizeToIosCookie(cookie)
             val proxyCfg = parseProxy(proxy)
             val client = buildOkHttpClient(proxyCfg, timeoutSec = 20L)
             val info = com.cayxu.app.automation.instagram.IgTaToolClient.checkCookieIg(client, unquoted)

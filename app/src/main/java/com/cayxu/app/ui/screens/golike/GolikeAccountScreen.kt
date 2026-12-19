@@ -980,7 +980,7 @@ fun GolikeAccountScreen(navController: NavController) {
                                     rawCookie = line
                                 }
 
-                                if (!rawCookie.contains("sessionid") || !rawCookie.contains("ds_user_id") || !rawCookie.contains("csrftoken")) {
+                                if (!rawCookie.contains("sessionid") && !rawCookie.startsWith("Bearer IGT:2:")) {
                                     continue
                                 }
 

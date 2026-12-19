@@ -174,11 +174,11 @@ fun InstagramCookieBottomSheet(
                         val lines = rawInput.lines().map { it.trim() }.filter { it.isNotBlank() }
                         val hasValidCookieLine = lines.any { line ->
                             val rawCookie = if (line.contains("|")) line.substring(0, line.lastIndexOf("|")).trim() else line
-                            rawCookie.contains("sessionid") && rawCookie.contains("ds_user_id") && rawCookie.contains("csrftoken")
+                            rawCookie.contains("sessionid") || rawCookie.startsWith("Bearer IGT:2:")
                         }
 
                         if (!hasValidCookieLine) {
-                            val msg = "Cookie thiếu các trường bắt buộc (cần có sessionid, ds_user_id, csrftoken)"
+                            val msg = "Chuỗi không hợp lệ (cần có sessionid trong Cookie hoặc Bearer IGT:2:...)"
                             statusMessage = msg
                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                             return@Button
@@ -203,7 +203,7 @@ fun InstagramCookieBottomSheet(
                                         rawCookie = line
                                     }
 
-                                    if (!rawCookie.contains("sessionid") || !rawCookie.contains("ds_user_id") || !rawCookie.contains("csrftoken")) {
+                                    if (!rawCookie.contains("sessionid") && !rawCookie.startsWith("Bearer IGT:2:")) {
                                         continue
                                     }
 
